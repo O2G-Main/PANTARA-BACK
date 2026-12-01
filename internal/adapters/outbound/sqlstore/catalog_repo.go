@@ -325,9 +325,9 @@ func (r MemberRepo) UpdateProfile(ctx context.Context, orgID string, m member.Me
 		ex := r.exec(txCtx)
 		empType, workOver, resOver, prefersRaw, avoidsRaw, leaveReqsRaw := marshalMemberExtras(m)
 		res, err := ex.ExecContext(txCtx, r.q(`
-			UPDATE members SET name = $1, initials = $2, role_title = $3, employment_type = $4, team = $5, division = $6, email = $7, weekly_limit = $8, work_hours_override = $9, reserve_hours_override = $10, photo_url = $11, is_active = $12, prefers_json = $13, avoids_json = $14, leave_requests_json = $15, updated_at = $16
-			WHERE organization_id = $17 AND id = $18
-		`), m.Name, m.Initials, m.Role, empType, m.Team, m.Division, m.Email, m.WeeklyLimit, workOver, resOver, m.Photo, m.IsActive, prefersRaw, avoidsRaw, leaveReqsRaw, time.Now().UTC(), orgID, m.ID)
+			UPDATE members SET name = $1, initials = $2, role_title = $3, employment_type = $4, team = $5, division = $6, email = $7, weekly_limit = $8, work_hours_override = $9, reserve_hours_override = $10, photo_url = $11, is_active = $12, prefers_json = $13, avoids_json = $14, leave_requests_json = $15, updated_at = $16, user_id = COALESCE(NULLIF($17, ''), user_id)
+			WHERE organization_id = $18 AND id = $19
+		`), m.Name, m.Initials, m.Role, empType, m.Team, m.Division, m.Email, m.WeeklyLimit, workOver, resOver, m.Photo, m.IsActive, prefersRaw, avoidsRaw, leaveReqsRaw, time.Now().UTC(), m.UserID, orgID, m.ID)
 		if err != nil {
 			return err
 		}

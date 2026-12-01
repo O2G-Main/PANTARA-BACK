@@ -26,6 +26,7 @@ type Decision struct {
 	DecidedBy      string             `json:"decidedBy,omitempty"`
 	MemberIDs      []string           `json:"memberIds"`
 	Rank           *int               `json:"rank"`
+	Offer          bool               `json:"offer,omitempty"`
 	Rejected       bool               `json:"rejected,omitempty"`
 	Preset         workspace.PresetID `json:"preset"`
 	ReasonCode     string             `json:"reasonCode,omitempty"`

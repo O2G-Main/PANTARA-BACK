@@ -63,6 +63,22 @@ func Simulate(
 	if len(warnThreshold) > 0 && warnThreshold[0] > 0 && warnThreshold[0] < 1 {
 		overloadAt = warnThreshold[0]
 	}
+	return SimulateWithReserve(t, scenario, members, tasks, overloadAt, 0)
+}
+
+// SimulateWithReserve evaluates what-if utilization scaled by reserveRatio for non-high priority tasks.
+func SimulateWithReserve(
+	t task.Task,
+	scenario []task.Assignment,
+	members []member.Member,
+	tasks []task.Task,
+	overloadAt float64,
+	reserveRatio float64,
+) SimulationResult {
+	if overloadAt <= 0 || overloadAt >= 1 {
+		overloadAt = DefaultOverloadThreshold
+	}
+	openRatio := ReserveOpenRatio(t.Priority, reserveRatio)
 
 	addedByMember := make(map[string]float64, len(scenario))
 	for _, s := range scenario {
@@ -81,7 +97,7 @@ func Simulate(
 			Before:    before,
 			After:     before + added,
 			Added:     added,
-			Available: *m.AvailableHours,
+			Available: *m.AvailableHours * openRatio,
 		})
 	}
 

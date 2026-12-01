@@ -32,6 +32,7 @@ type CatalogUseCase struct {
 	tokens   port.TokenService
 	mailer   port.Mailer
 	sec      port.SecurityStore
+	bus      port.EventBus
 	clock    port.Clock
 	baseURL  string
 }
@@ -49,6 +50,7 @@ func NewCatalogUseCase(
 	tokens port.TokenService,
 	mailer port.Mailer,
 	sec port.SecurityStore,
+	bus port.EventBus,
 	clock port.Clock,
 	baseURL string,
 ) *CatalogUseCase {
@@ -65,8 +67,15 @@ func NewCatalogUseCase(
 		tokens:   tokens,
 		mailer:   mailer,
 		sec:      sec,
+		bus:      bus,
 		clock:    clock,
 		baseURL:  strings.TrimRight(baseURL, "/"),
+	}
+}
+
+func (uc *CatalogUseCase) publish(ctx context.Context, orgID, evtType string) {
+	if uc.bus != nil {
+		uc.bus.Publish(ctx, port.Event{OrganizationID: orgID, Type: evtType})
 	}
 }
 
@@ -524,7 +533,13 @@ func (uc *CatalogUseCase) ResendInvite(ctx context.Context, claims auth.Claims, 
 		ExpiresAt:        now.Add(InviteTokenTTL),
 		CreatedAt:        now,
 	}
-	if err := uc.auth.CreateInvitation(ctx, inv); err != nil {
+	err = uc.tx.WithinTx(ctx, func(txCtx context.Context) error {
+		if err := uc.auth.RevokePendingInvitationsByMember(txCtx, claims.OrganizationID, m.ID); err != nil {
+			return err
+		}
+		return uc.auth.CreateInvitation(txCtx, inv)
+	})
+	if err != nil {
 		return "", err
 	}
 	acceptURL := fmt.Sprintf("%s/undangan/%s", uc.baseURL, rawTok)
@@ -636,12 +651,31 @@ func (uc *CatalogUseCase) UpdateMemberProfile(ctx context.Context, claims auth.C
 		if err := uc.members.UpdateProfile(txCtx, claims.OrganizationID, m); err != nil {
 			return err
 		}
-		if claims.Role.CanAccessHR() && in.HasAvailableHours {
-			if in.AvailableHours != nil && (*in.AvailableHours < 0 || *in.AvailableHours > 168) {
-				return errs.Validation("Ketersediaan harus antara 0 dan 168.")
+		if claims.Role.CanAccessHR() && (in.HasAvailableHours || in.WeeklyLimit != nil) {
+			avail := m.AvailableHours
+			if in.HasAvailableHours {
+				if in.AvailableHours != nil && (*in.AvailableHours < 0 || *in.AvailableHours > 168) {
+					return errs.Validation("Ketersediaan harus antara 0 dan 168.")
+				}
+				avail = in.AvailableHours
 			}
-			if err := uc.members.SaveAvailability(txCtx, claims.OrganizationID, period.ID, id, in.AvailableHours, m.WeeklyLimit, m.LeaveDates); err != nil {
+			if err := uc.members.SaveAvailability(txCtx, claims.OrganizationID, period.ID, id, avail, m.WeeklyLimit, m.LeaveDates); err != nil {
 				return err
+			}
+		}
+		if m.UserID != "" {
+			if in.Name != nil || in.Email != nil {
+				if err := uc.auth.UpdateUserProfile(txCtx, m.UserID, m.Name, m.Email); err != nil {
+					return err
+				}
+			}
+			if claims.Role.CanAccessHR() && in.IsActive != nil {
+				if err := uc.auth.UpdateUserAccessAndActive(txCtx, claims.OrganizationID, id, m.Access, m.IsActive, !m.IsActive); err != nil {
+					return err
+				}
+				if !m.IsActive {
+					_ = uc.auth.RevokeAllRefreshSessions(txCtx, m.UserID)
+				}
 			}
 		}
 		return nil
@@ -649,6 +683,12 @@ func (uc *CatalogUseCase) UpdateMemberProfile(ctx context.Context, claims auth.C
 	if err != nil {
 		return member.Member{}, err
 	}
+	if m.UserID != "" && claims.Role.CanAccessHR() && in.IsActive != nil && !m.IsActive {
+		if u, uErr := uc.auth.GetUserByID(ctx, m.UserID); uErr == nil {
+			_ = uc.sec.SetSessionVersion(ctx, u.ID, u.SessionVersion, AccessTokenTTL)
+		}
+	}
+	uc.publish(ctx, claims.OrganizationID, "member_updated")
 	return uc.members.Get(ctx, claims.OrganizationID, period.ID, id)
 }
 
@@ -675,6 +715,7 @@ func (uc *CatalogUseCase) SaveMemberAvailability(ctx context.Context, orgID, per
 	if err := uc.members.SaveAvailability(ctx, orgID, periodID, memberID, avail, limit, leaveDates); err != nil {
 		return member.Member{}, err
 	}
+	uc.publish(ctx, orgID, "member_updated")
 	return uc.members.Get(ctx, orgID, periodID, memberID)
 }
 
@@ -726,7 +767,7 @@ func (uc *CatalogUseCase) DecideMemberLeaveByManager(ctx context.Context, claims
 				Title:          "Status cuti diperbarui: " + msg,
 				Subtitle:       fmt.Sprintf("%s (%s - %s)", req.Type, req.Start, req.End),
 				Href:           "/saya/cuti",
-				Kind:           notification.KindOperational,
+				Kind:           notification.KindTaskResponse,
 				CreatedAt:      now,
 			}
 		}
@@ -737,7 +778,9 @@ func (uc *CatalogUseCase) DecideMemberLeaveByManager(ctx context.Context, claims
 	}
 	if memberNotice != nil && decidedReq != nil {
 		_ = uc.notifs.Upsert(ctx, *memberNotice)
+		uc.publish(ctx, claims.OrganizationID, "notification")
 	}
+	uc.publish(ctx, claims.OrganizationID, "member_updated")
 	return updated, nil
 }
 
@@ -961,5 +1004,9 @@ func (uc *CatalogUseCase) RemindMember(ctx context.Context, claims auth.Claims, 
 		Kind:           notification.KindReminder,
 		CreatedAt:      uc.clock.Now().UTC(),
 	}
-	return uc.notifs.Upsert(ctx, n)
+	if err := uc.notifs.Upsert(ctx, n); err != nil {
+		return err
+	}
+	uc.publish(ctx, claims.OrganizationID, "notification")
+	return nil
 }

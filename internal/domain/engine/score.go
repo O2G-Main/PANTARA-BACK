@@ -87,11 +87,24 @@ func EffectiveWeights(preset workspace.PresetID, complexity member.Level) Weight
 	return w
 }
 
-// AllocatedHours sums assigned hours for m across non-draft, non-open tasks.
+// ReserveOpenRatio returns usable capacity fraction for a task (reserve capacity unlocks only for high priority).
+func ReserveOpenRatio(priority task.Priority, reserveRatio float64) float64 {
+	if priority == task.PriorityHigh {
+		return 1.0
+	}
+	if reserveRatio < 0 {
+		reserveRatio = 0
+	} else if reserveRatio > 0.3 {
+		reserveRatio = 0.3
+	}
+	return 1.0 - reserveRatio
+}
+
+// AllocatedHours sums assigned hours for m across non-draft, non-open, non-proposal tasks.
 func AllocatedHours(memberID string, tasks []task.Task) float64 {
 	var total float64
 	for _, t := range tasks {
-		if t.Status == task.StatusDraft || t.Status == task.StatusOpen {
+		if t.Status == task.StatusDraft || t.Status == task.StatusOpen || t.Proposal {
 			continue
 		}
 		for _, a := range t.Assignments {
@@ -130,7 +143,7 @@ func NearbyDeadlines(memberID, dueDate string, tasks []task.Task, excludeTaskID 
 	}
 	var out []task.Task
 	for _, t := range tasks {
-		if t.ID == excludeTaskID || !t.Status.IsActive() {
+		if t.ID == excludeTaskID || !t.Status.IsActive() || t.Proposal {
 			continue
 		}
 		assigned := false
@@ -159,7 +172,7 @@ func NearbyDeadlines(memberID, dueDate string, tasks []task.Task, excludeTaskID 
 func ClashingDeadline(memberID string, tasks []task.Task) string {
 	var active []task.Task
 	for _, t := range tasks {
-		if !t.Status.IsActive() {
+		if !t.Status.IsActive() || t.Proposal {
 			continue
 		}
 		for _, a := range t.Assignments {
@@ -251,16 +264,7 @@ func RankCandidates(
 	}
 	w := EffectiveWeights(settings.Preset, complexity)
 	// Kapasitas cadangan hanya terbuka untuk tugas prioritas tinggi.
-	openRatio := 1.0
-	if t.Priority != task.PriorityHigh {
-		rr := settings.ReserveRatio
-		if rr < 0 {
-			rr = 0
-		} else if rr > 0.3 {
-			rr = 0.3
-		}
-		openRatio = 1.0 - rr
-	}
+	openRatio := ReserveOpenRatio(t.Priority, settings.ReserveRatio)
 
 	candidates := make([]Candidate, 0, len(members))
 	filtered := make([]FilteredCandidate, 0)

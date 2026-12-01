@@ -310,3 +310,50 @@ func (r HRRepo) CreatePerformanceReview(ctx context.Context, rev workspace.Perfo
 	}
 	return nil
 }
+
+func (r HRRepo) GetFollowUps(ctx context.Context, orgID string) (workspace.HRFollowUps, error) {
+	out := workspace.EmptyHRFollowUps()
+	rows, err := r.exec(ctx).QueryContext(ctx, r.q(`
+		SELECT kind, item_key, payload_json FROM hr_follow_ups WHERE organization_id = $1
+	`), orgID)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind, key, raw string
+		if err := rows.Scan(&kind, &key, &raw); err != nil {
+			return out, err
+		}
+		switch kind {
+		case "contracts":
+			var p workspace.ContractProfile
+			if json.Unmarshal([]byte(raw), &p) == nil {
+				out.Contracts[key] = p
+			}
+		case "renewals":
+			var d workspace.ContractDraft
+			if json.Unmarshal([]byte(raw), &d) == nil {
+				out.Renewals[key] = d
+			}
+		case "development":
+			var d workspace.DevelopmentDraft
+			if json.Unmarshal([]byte(raw), &d) == nil {
+				out.Development[key] = d
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+func (r HRRepo) SaveFollowUp(ctx context.Context, orgID, kind, itemKey string, payloadJSON []byte, updatedBy string, at time.Time) error {
+	_, err := r.exec(ctx).ExecContext(ctx, r.q(`
+		INSERT INTO hr_follow_ups (organization_id, kind, item_key, payload_json, updated_by, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (organization_id, kind, item_key) DO UPDATE SET
+			payload_json = EXCLUDED.payload_json,
+			updated_by = EXCLUDED.updated_by,
+			updated_at = EXCLUDED.updated_at
+	`), orgID, kind, itemKey, string(payloadJSON), updatedBy, at)
+	return err
+}

@@ -64,6 +64,7 @@ func TestUpgradeExistingArunikaSeed(t *testing.T) {
 		Decs:     DecisionRepo{Store: s},
 		Notifs:   NotificationRepo{Store: s},
 		HR:       HRRepo{Store: s},
+		Hub:      HubRepo{Store: s},
 		Hasher:   security.Argon2Hasher{},
 		Clock:    security.RealClock{},
 	}

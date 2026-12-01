@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -107,6 +108,7 @@ func httpStatusFor(kind errs.Kind) int {
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
+	reqID := middleware.GetReqID(r.Context())
 	if appErr, ok := errs.AsError(err); ok {
 		msg := appErr.Message
 		code := appErr.Code
@@ -114,6 +116,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 			code = string(appErr.Kind)
 		}
 		if appErr.Kind == errs.KindInternal {
+			slog.Default().Error("internal error", "request_id", reqID, "method", r.Method, "path", r.URL.Path, "error", err)
 			msg = "Terjadi kendala pada server. Silakan coba beberapa saat lagi."
 		}
 		writeJSON(w, httpStatusFor(appErr.Kind), ErrorEnvelope{
@@ -125,7 +128,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		})
 		return
 	}
-	_ = middleware.GetReqID(r.Context())
+	slog.Default().Error("unhandled error", "request_id", reqID, "method", r.Method, "path", r.URL.Path, "error", err)
 	writeJSON(w, http.StatusInternalServerError, ErrorEnvelope{
 		Error: ErrorBody{
 			Code:    "internal_error",

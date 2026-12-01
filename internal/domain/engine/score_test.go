@@ -241,3 +241,51 @@ func TestReserveRatioCapacity(t *testing.T) {
 	bimaUrgentReserve := findBima(engine.RankCandidates(urgentTask, ds.Members, ds.Tasks, reserveSettings, names, testToday))
 	approxEqual(t, bimaUrgentReserve.UtilAfter, bimaUrgentBase.UtilAfter, 1e-6, "urgent task bypasses reserveRatio")
 }
+
+func TestProposalExclusionSimulateReserveAndAutoPerfScoping(t *testing.T) {
+	avail := 20.0
+	m := member.Member{ID: "hana", Name: "Hana", AvailableHours: &avail, WeeklyLimit: 20}
+	tasks := []task.Task{
+		{
+			ID:             "TGS-PROP",
+			DueDate:        "2026-10-02",
+			Priority:       task.PriorityNormal,
+			Status:         task.StatusWaiting,
+			Proposal:       true,
+			RemainingHours: 8,
+			Assignments:    []task.Assignment{{MemberID: "hana", Hours: 8}},
+		},
+		{
+			ID:             "TGS-ACTIVE",
+			DueDate:        "2026-10-02",
+			Priority:       task.PriorityNormal,
+			Status:         task.StatusRunning,
+			RemainingHours: 4,
+			Assignments:    []task.Assignment{{MemberID: "hana", Hours: 4}},
+		},
+	}
+
+	if got := engine.AllocatedHours("hana", tasks); got != 4 {
+		t.Fatalf("proposal must not count toward AllocatedHours: got %.2f want 4", got)
+	}
+	if got := engine.CommittedUntil("hana", "2026-10-02", tasks, ""); got != 4 {
+		t.Fatalf("proposal must not count toward CommittedUntil: got %.2f want 4", got)
+	}
+
+	sim := engine.SimulateWithReserve(task.Task{ID: "TGS-NEW", DueDate: "2026-10-02", Priority: task.PriorityNormal},
+		[]task.Assignment{{MemberID: "hana", Hours: 4}}, []member.Member{m}, tasks, 0.9, 0.25)
+	if len(sim.Rows) != 1 || sim.Rows[0].Available != 15 {
+		t.Fatalf("expected SimulateWithReserve to scale available hours by 0.75 (15h): got=%+v", sim.Rows)
+	}
+
+	// Historical task missing CompletedAt in another month must not zero out 2026-10 score
+	q := 90.0
+	perfTasks := []task.Task{
+		{ID: "TGS-OLD", DueDate: "2026-08-10", Status: task.StatusDone, CompletedAt: "", Assignments: []task.Assignment{{MemberID: "bima", Hours: 4}}},
+		{ID: "TGS-OCT", DueDate: "2026-10-05", Status: task.StatusDone, CompletedAt: "2026-10-04", QualityScore: &q, Assignments: []task.Assignment{{MemberID: "bima", Hours: 4}}},
+	}
+	onTime, qual, auto := engine.AutomaticPerformance(perfTasks, "bima", "2026-10")
+	if onTime == nil || *onTime != 100 || qual == nil || *qual != 90 || auto == nil || *auto != 95 {
+		t.Fatalf("expected historical missing date not to break 2026-10 auto perf: onTime=%v qual=%v auto=%v", onTime, qual, auto)
+	}
+}

@@ -44,8 +44,10 @@ type ReportAndNotifUseCase struct {
 	projects port.ProjectRepository
 	tasks    port.TaskRepository
 	decs     port.DecisionRepository
+	auth     port.AuthRepository
 	notifs   port.NotificationRepository
 	hr       port.HRRepository
+	bus      port.EventBus
 	clock    port.Clock
 }
 
@@ -56,8 +58,10 @@ func NewReportAndNotifUseCase(
 	projects port.ProjectRepository,
 	tasks port.TaskRepository,
 	decs port.DecisionRepository,
+	authRepo port.AuthRepository,
 	notifs port.NotificationRepository,
 	hr port.HRRepository,
+	bus port.EventBus,
 	clock port.Clock,
 ) *ReportAndNotifUseCase {
 	return &ReportAndNotifUseCase{
@@ -67,8 +71,10 @@ func NewReportAndNotifUseCase(
 		projects: projects,
 		tasks:    tasks,
 		decs:     decs,
+		auth:     authRepo,
 		notifs:   notifs,
 		hr:       hr,
+		bus:      bus,
 		clock:    clock,
 	}
 }
@@ -217,21 +223,49 @@ func (uc *ReportAndNotifUseCase) GetRelationGraph(ctx context.Context, orgID str
 
 // ListNotifications combines persisted event inbox records with fresh operational alerts
 // (avoiding stale ghost operational alerts after tasks/availability are resolved).
-func (uc *ReportAndNotifUseCase) ListNotifications(ctx context.Context, claims auth.Claims) ([]notification.Notice, error) {
+func (uc *ReportAndNotifUseCase) ListNotifications(ctx context.Context, claims auth.Claims, periodIDs ...string) ([]notification.Notice, error) {
+	prefs := auth.DefaultNotifyPrefs()
+	if uc.auth != nil {
+		if u, uErr := uc.auth.GetUserByID(ctx, claims.UserID); uErr == nil {
+			prefs = u.NotifyPrefs
+		}
+	}
+
 	persisted, err := uc.notifs.ListByUser(ctx, claims.OrganizationID, claims.UserID)
 	if err != nil {
 		return nil, err
 	}
 	readMap := make(map[string]notification.Notice, len(persisted))
 	inbox := make([]notification.Notice, 0, len(persisted))
+	seenIDs := make(map[string]bool, len(persisted))
 	for _, n := range persisted {
 		readMap[n.ID] = n
-		if n.Kind != notification.KindOperational {
-			inbox = append(inbox, n)
+		if n.Kind == notification.KindOperational {
+			continue
 		}
+		if n.Kind == notification.KindTaskAssigned && !prefs.Assigned {
+			continue
+		}
+		if n.Kind == notification.KindTaskResponse && !prefs.Rejected {
+			continue
+		}
+		if n.Kind == notification.KindReminder && !prefs.Reminder {
+			continue
+		}
+		inbox = append(inbox, n)
+		seenIDs[n.ID] = true
 	}
 
-	p, err := uc.ws.GetActivePeriod(ctx, claims.OrganizationID)
+	var periodID string
+	if len(periodIDs) > 0 {
+		periodID = periodIDs[0]
+	}
+	var p workspace.WorkPeriod
+	if periodID != "" {
+		p, err = uc.ws.GetPeriod(ctx, claims.OrganizationID, periodID)
+	} else {
+		p, err = uc.ws.GetActivePeriod(ctx, claims.OrganizationID)
+	}
 	if err != nil {
 		return inbox, nil
 	}
@@ -243,6 +277,10 @@ func (uc *ReportAndNotifUseCase) ListNotifications(ctx context.Context, claims a
 	today, _ := uc.todayAndNow()
 
 	addOp := func(id, title, subtitle, href string) {
+		if seenIDs[id] {
+			return
+		}
+		seenIDs[id] = true
 		prev, seen := readMap[id]
 		inbox = append(inbox, notification.Notice{
 			ID:             id,
@@ -259,18 +297,80 @@ func (uc *ReportAndNotifUseCase) ListNotifications(ctx context.Context, claims a
 	}
 
 	if claims.Role == auth.RoleMember && claims.MemberID != "" {
-		for _, t := range tasks {
-			if t.Status != task.StatusWaiting {
+		decs, _ := uc.decs.List(ctx, claims.OrganizationID)
+		decByTask := make(map[string]string, len(decs))
+		for _, d := range decs {
+			if d.Rejected {
 				continue
 			}
+			for _, mid := range d.MemberIDs {
+				if mid == claims.MemberID {
+					decByTask[d.TaskID] = d.ID
+					break
+				}
+			}
+		}
+
+		for _, t := range tasks {
+			href := "/saya/tugas/" + t.ID
+			for _, c := range t.Comments {
+				if c.Author == claims.Name {
+					continue
+				}
+				for _, mid := range c.Mentions {
+					if mid == claims.MemberID {
+						addOp("mention-"+c.ID+"-"+claims.MemberID, c.Author+" menandaimu", t.Title+" · "+c.Text, href)
+						break
+					}
+				}
+			}
+
+			assigned := false
 			for _, a := range t.Assignments {
 				if a.MemberID == claims.MemberID {
+					assigned = true
+					break
+				}
+			}
+			if !assigned {
+				continue
+			}
+			if t.Status == task.StatusWaiting && prefs.Assigned {
+				title := "Penugasan baru menunggu jawabanmu"
+				if t.Proposal {
+					title = "Tawaran penugasan baru menunggu jawabanmu"
+				}
+				addOp(
+					"masuk-"+t.ID,
+					title,
+					fmt.Sprintf("%s · %s jam · tenggat %s", t.Title, fmtNumberLite(t.EffortOrRemaining()), t.DueDate),
+					href,
+				)
+			}
+			if !t.Proposal && t.Status == task.StatusRunning {
+				if prefs.Assigned {
+					suffix := t.CreatedAt
+					if did := decByTask[t.ID]; did != "" {
+						suffix = did
+					}
 					addOp(
-						"masuk-"+t.ID,
-						"Penugasan baru menunggu jawabanmu",
-						fmt.Sprintf("%s · %s jam · tenggat %s", t.Title, fmtNumberLite(t.EffortOrRemaining()), t.DueDate),
-						"/saya/tugas/"+t.ID,
+						fmt.Sprintf("assigned-%s-%s-%s", t.ID, claims.MemberID, suffix),
+						"Tugas untukmu: "+t.Title,
+						"Buka untuk melihat pekerjaan",
+						href,
 					)
+				}
+				if prefs.Reminder {
+					if dl, dlErr := engine.DeadlineAt(t.DueDate, t.DueTime); dlErr == nil {
+						rem := dl.Sub(now)
+						if rem <= 24*time.Hour {
+							title := "Tenggat mendekat"
+							if rem < 0 {
+								title = "Tenggat terlewat"
+							}
+							addOp("due-"+t.ID+"-"+claims.MemberID+"-"+t.DueDate, title, t.Title, href)
+						}
+					}
 				}
 			}
 		}
@@ -293,14 +393,19 @@ func (uc *ReportAndNotifUseCase) ListNotifications(ctx context.Context, claims a
 						"/tugas?status=belum",
 					)
 				}
-				for _, m := range members {
-					if m.AvailableHours == nil {
-						addOp("avail-"+m.ID, "Ketersediaan "+m.Name+" belum diisi", "Belum ikut rekomendasi sampai dilengkapi.", "/tim/"+m.ID)
+				if prefs.Reminder {
+					for _, m := range members {
+						if m.AvailableHours == nil {
+							addOp("avail-"+m.ID, "Ketersediaan "+m.Name+" belum diisi", "Belum ikut rekomendasi sampai dilengkapi.", "/tim/"+m.ID)
+						}
 					}
 				}
 				for _, t := range tasks {
-					if t.Status == task.StatusOpen && t.ResponseReason != "" {
+					if t.Status == task.StatusOpen && t.ResponseReason != "" && prefs.Rejected {
 						addOp("tolak-"+t.ID, "Penugasan ditolak: "+t.Title, t.ResponseReason, "/tugas/"+t.ID)
+					}
+					if t.EffectiveWorkStage() == task.WorkStageBlocked && t.Status != task.StatusDone {
+						addOp("blocked-"+t.ID, "Pekerjaan terhambat", t.Title, "/tugas/"+t.ID)
 					}
 					if t.ExtraTime != nil && t.ExtraTime.Status == task.ExtraTimePending {
 						addOp(
@@ -319,16 +424,22 @@ func (uc *ReportAndNotifUseCase) ListNotifications(ctx context.Context, claims a
 						)
 					}
 				}
-				for _, r := range engine.ReplanRisks(tasks, members, today) {
-					sub := fmt.Sprintf("%s kekurangan jam sampai tenggat.", r.Member.Name)
-					if r.Kind == "cuti" {
-						sub = fmt.Sprintf("%s cuti sampai tenggat.", r.Member.Name)
+				if prefs.Reminder {
+					for _, r := range engine.ReplanRisks(tasks, members, today) {
+						sub := fmt.Sprintf("%s kekurangan jam sampai tenggat.", r.Member.Name)
+						if r.Kind == "cuti" {
+							sub = fmt.Sprintf("%s cuti sampai tenggat.", r.Member.Name)
+						}
+						addOp("ulang-"+r.Task.ID+"-"+r.Member.ID, "Perlu dijadwal ulang: "+r.Task.Title, sub, "/tugas/"+r.Task.ID)
 					}
-					addOp("ulang-"+r.Task.ID+"-"+r.Member.ID, "Perlu dijadwalkan ulang: "+r.Task.Title, sub, "/tugas/"+r.Task.ID)
 				}
 				for _, t := range tasks {
 					if t.Status == task.StatusWaiting {
-						addOp("tunggu-"+t.ID, "Menunggu jawaban: "+t.Title, "Ditugaskan, belum dijawab karyawan.", "/tugas/"+t.ID)
+						sub := "Ditugaskan, belum dijawab karyawan."
+						if t.Proposal {
+							sub = "Tawaran dikirim ke freelancer."
+						}
+						addOp("tunggu-"+t.ID, "Menunggu jawaban: "+t.Title, sub, "/tugas/"+t.ID)
 					}
 				}
 				for _, m := range members {
@@ -342,7 +453,7 @@ func (uc *ReportAndNotifUseCase) ListNotifications(ctx context.Context, claims a
 							)
 						}
 					}
-					if m.AvailableHours == nil {
+					if m.AvailableHours == nil || !prefs.Reminder {
 						continue
 					}
 					if near := engine.ClashingDeadline(m.ID, tasks); near != "" {
@@ -402,8 +513,8 @@ func (uc *ReportAndNotifUseCase) MarkRead(ctx context.Context, claims auth.Claim
 	return uc.notifs.MarkRead(ctx, claims.OrganizationID, claims.UserID, id, now)
 }
 
-func (uc *ReportAndNotifUseCase) MarkAllRead(ctx context.Context, claims auth.Claims) error {
-	items, _ := uc.ListNotifications(ctx, claims)
+func (uc *ReportAndNotifUseCase) MarkAllRead(ctx context.Context, claims auth.Claims, periodIDs ...string) error {
+	items, _ := uc.ListNotifications(ctx, claims, periodIDs...)
 	now := uc.clock.Now().UTC()
 	for _, n := range items {
 		if !n.Read {

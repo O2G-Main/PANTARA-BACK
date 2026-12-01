@@ -211,6 +211,88 @@ func (h *hrHandlers) decideLeave(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{"member": m})
 }
 
+func (h *hrHandlers) getFollowUps(w http.ResponseWriter, r *http.Request) {
+	claims := mustClaims(r.Context())
+	fu, err := h.uc.GetFollowUps(r.Context(), claims.OrganizationID)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, map[string]any{"followUps": fu})
+}
+
+func (h *hrHandlers) saveContractFollowUp(w http.ResponseWriter, r *http.Request) {
+	claims := mustClaims(r.Context())
+	memberID := chi.URLParam(r, "memberId")
+	var body workspace.ContractProfile
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	fu, err := h.uc.SaveContractFollowUp(r.Context(), claims, memberID, body)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, map[string]any{"followUps": fu})
+}
+
+func (h *hrHandlers) saveRenewalFollowUp(w http.ResponseWriter, r *http.Request) {
+	claims := mustClaims(r.Context())
+	var body struct {
+		Key      string `json:"key"`
+		Outcome  string `json:"outcome"`
+		Reason   string `json:"reason"`
+		Evidence string `json:"evidence"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	fu, err := h.uc.SaveRenewalFollowUp(r.Context(), claims, body.Key, workspace.ContractDraft{
+		Outcome:  body.Outcome,
+		Reason:   body.Reason,
+		Evidence: body.Evidence,
+	})
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, map[string]any{"followUps": fu})
+}
+
+func (h *hrHandlers) saveDevelopmentFollowUp(w http.ResponseWriter, r *http.Request) {
+	claims := mustClaims(r.Context())
+	var body struct {
+		Key          string `json:"key"`
+		Goal         string `json:"goal"`
+		Evidence     string `json:"evidence"`
+		Action       string `json:"action"`
+		ReviewDate   string `json:"reviewDate"`
+		CompetencyID string `json:"competencyId"`
+		Level        int    `json:"level"`
+		Target       int    `json:"target"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	fu, err := h.uc.SaveDevelopmentFollowUp(r.Context(), claims, body.Key, workspace.DevelopmentDraft{
+		Goal:         body.Goal,
+		Evidence:     body.Evidence,
+		Action:       body.Action,
+		ReviewDate:   body.ReviewDate,
+		CompetencyID: body.CompetencyID,
+		Level:        body.Level,
+		Target:       body.Target,
+	})
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, map[string]any{"followUps": fu})
+}
+
 func (h *hrHandlers) listPerformanceReviews(w http.ResponseWriter, r *http.Request) {
 	claims := mustClaims(r.Context())
 	period := r.URL.Query().Get("period")

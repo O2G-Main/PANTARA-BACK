@@ -2,11 +2,13 @@ package usecase
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -55,6 +57,8 @@ type HRUseCase struct {
 	auth    port.AuthRepository
 	notifs  port.NotificationRepository
 	hr      port.HRRepository
+	hub     port.HubRepository
+	bus     port.EventBus
 	clock   port.Clock
 }
 
@@ -67,6 +71,8 @@ func NewHRUseCase(
 	authRepo port.AuthRepository,
 	notifs port.NotificationRepository,
 	hr port.HRRepository,
+	hub port.HubRepository,
+	bus port.EventBus,
 	clock port.Clock,
 ) *HRUseCase {
 	return &HRUseCase{
@@ -77,7 +83,15 @@ func NewHRUseCase(
 		auth:    authRepo,
 		notifs:  notifs,
 		hr:      hr,
+		hub:     hub,
+		bus:     bus,
 		clock:   clock,
+	}
+}
+
+func (uc *HRUseCase) publish(ctx context.Context, orgID, evtType string) {
+	if uc.bus != nil {
+		uc.bus.Publish(ctx, port.Event{OrganizationID: orgID, Type: evtType})
 	}
 }
 
@@ -106,6 +120,7 @@ func (uc *HRUseCase) CreateDivision(ctx context.Context, orgID, name string) (st
 	if err := uc.hr.CreateDivision(ctx, orgID, name); err != nil {
 		return "", err
 	}
+	uc.publish(ctx, orgID, "hub_updated")
 	return name, nil
 }
 
@@ -134,9 +149,21 @@ func (uc *HRUseCase) RenameDivision(ctx context.Context, orgID, oldName, newName
 	if !foundOld {
 		return "", errs.NotFound("Divisi tidak ditemukan.")
 	}
-	if err := uc.hr.RenameDivision(ctx, orgID, oldName, newName); err != nil {
+	err = uc.tx.WithinTx(ctx, func(txCtx context.Context) error {
+		if err := uc.hr.RenameDivision(txCtx, orgID, oldName, newName); err != nil {
+			return err
+		}
+		if uc.hub != nil {
+			if err := uc.hub.RenameDepartmentByName(txCtx, orgID, oldName, newName, uc.clock.Now().UTC()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return "", err
 	}
+	uc.publish(ctx, orgID, "hub_updated")
 	return newName, nil
 }
 
@@ -194,6 +221,7 @@ func (uc *HRUseCase) PlaceMembers(ctx context.Context, claims auth.Claims, membe
 	if err := uc.hr.PlaceMembers(ctx, claims.OrganizationID, cleanIDs, division, cleanTeam); err != nil {
 		return nil, err
 	}
+	uc.publish(ctx, claims.OrganizationID, "hr_updated")
 	return uc.members.List(ctx, claims.OrganizationID, p.ID, true)
 }
 
@@ -219,6 +247,7 @@ func (uc *HRUseCase) UpdateHRSettings(ctx context.Context, orgID string, s works
 	if err := uc.hr.SaveHRSettings(ctx, orgID, s); err != nil {
 		return workspace.HRSettings{}, err
 	}
+	uc.publish(ctx, orgID, "hr_updated")
 	return s, nil
 }
 
@@ -269,6 +298,7 @@ func (uc *HRUseCase) UpdatePerformanceConfig(ctx context.Context, orgID string, 
 	if err := uc.hr.SavePerformanceConfig(ctx, orgID, cfg); err != nil {
 		return workspace.PerformanceConfig{}, err
 	}
+	uc.publish(ctx, orgID, "hr_updated")
 	return cfg, nil
 }
 
@@ -302,6 +332,7 @@ func (uc *HRUseCase) CreateHRRequest(ctx context.Context, claims auth.Claims, ti
 	if err := uc.hr.CreateHRRequest(ctx, req); err != nil {
 		return workspace.HRRequest{}, err
 	}
+	uc.publish(ctx, claims.OrganizationID, "hr_updated")
 	return req, nil
 }
 
@@ -329,6 +360,7 @@ func (uc *HRUseCase) MarkHRRequestRead(ctx context.Context, orgID, id string) (w
 		if err := uc.hr.UpdateHRRequest(ctx, req); err != nil {
 			return workspace.HRRequest{}, err
 		}
+		uc.publish(ctx, orgID, "hr_updated")
 	}
 	return req, nil
 }
@@ -344,6 +376,7 @@ func (uc *HRUseCase) HandleHRRequest(ctx context.Context, orgID, id string) (wor
 	if err := uc.hr.UpdateHRRequest(ctx, req); err != nil {
 		return workspace.HRRequest{}, err
 	}
+	uc.publish(ctx, orgID, "hr_updated")
 	return req, nil
 }
 
@@ -462,7 +495,7 @@ func (uc *HRUseCase) DecideLeaveByHR(ctx context.Context, claims auth.Claims, re
 				Title:          "Status cuti diperbarui: " + msg,
 				Subtitle:       fmt.Sprintf("%s (%s - %s)", req.Type, req.Start, req.End),
 				Href:           "/saya/cuti",
-				Kind:           notification.KindOperational,
+				Kind:           notification.KindTaskResponse,
 				CreatedAt:      now,
 			}
 		}
@@ -474,6 +507,7 @@ func (uc *HRUseCase) DecideLeaveByHR(ctx context.Context, claims auth.Claims, re
 	if memberNotice != nil && decidedReq != nil {
 		_ = uc.notifs.Upsert(ctx, *memberNotice)
 	}
+	uc.publish(ctx, claims.OrganizationID, "hr_updated")
 	return updated, nil
 }
 
@@ -583,5 +617,99 @@ func (uc *HRUseCase) CreatePerformanceReview(ctx context.Context, claims auth.Cl
 	if err := uc.hr.CreatePerformanceReview(ctx, rev); err != nil {
 		return workspace.PerformanceReview{}, err
 	}
+	uc.publish(ctx, claims.OrganizationID, "hr_updated")
 	return rev, nil
+}
+
+// --- HR Follow-Ups (Contracts, Renewals, Development) ---
+
+// GetFollowUps returns persisted contract profiles, renewal drafts, and development drafts for an org.
+func (uc *HRUseCase) GetFollowUps(ctx context.Context, orgID string) (workspace.HRFollowUps, error) {
+	return uc.hr.GetFollowUps(ctx, orgID)
+}
+
+// SaveContractFollowUp persists an HR contract profile (fixed-term flag & optional endDate) for a member.
+func (uc *HRUseCase) SaveContractFollowUp(ctx context.Context, claims auth.Claims, memberID string, draft workspace.ContractProfile) (workspace.HRFollowUps, error) {
+	memberID = strings.TrimSpace(memberID)
+	if memberID == "" {
+		return workspace.HRFollowUps{}, errs.Validation("ID anggota wajib diisi.")
+	}
+	period, err := uc.ws.GetActivePeriod(ctx, claims.OrganizationID)
+	if err != nil {
+		return workspace.HRFollowUps{}, err
+	}
+	if _, err := uc.members.Get(ctx, claims.OrganizationID, period.ID, memberID); err != nil {
+		return workspace.HRFollowUps{}, err
+	}
+	draft.EndDate = strings.TrimSpace(draft.EndDate)
+	if draft.EndDate != "" {
+		if _, err := time.Parse("2006-01-02", draft.EndDate); err != nil {
+			return workspace.HRFollowUps{}, errs.Validation("Format tanggal akhir kontrak harus YYYY-MM-DD.")
+		}
+	}
+	raw, _ := json.Marshal(draft)
+	if err := uc.hr.SaveFollowUp(ctx, claims.OrganizationID, "contracts", memberID, raw, claims.UserID, uc.clock.Now().UTC()); err != nil {
+		return workspace.HRFollowUps{}, err
+	}
+	uc.publish(ctx, claims.OrganizationID, "hr_updated")
+	return uc.hr.GetFollowUps(ctx, claims.OrganizationID)
+}
+
+// SaveRenewalFollowUp persists an HR contract renewal follow-up draft under its composite key.
+func (uc *HRUseCase) SaveRenewalFollowUp(ctx context.Context, claims auth.Claims, key string, draft workspace.ContractDraft) (workspace.HRFollowUps, error) {
+	key = strings.TrimSpace(key)
+	draft.Outcome = strings.TrimSpace(draft.Outcome)
+	draft.Reason = strings.TrimSpace(draft.Reason)
+	draft.Evidence = strings.TrimSpace(draft.Evidence)
+	if key == "" {
+		return workspace.HRFollowUps{}, errs.Validation("Kunci tindak lanjut kontrak wajib diisi.")
+	}
+	switch draft.Outcome {
+	case "renew", "discuss", "end":
+	default:
+		return workspace.HRFollowUps{}, errs.Validation("Outcome kontrak harus renew, discuss, atau end.")
+	}
+	if draft.Reason == "" {
+		return workspace.HRFollowUps{}, errs.Validation("Alasan tindak lanjut kontrak wajib diisi.")
+	}
+	raw, _ := json.Marshal(draft)
+	if err := uc.hr.SaveFollowUp(ctx, claims.OrganizationID, "renewals", key, raw, claims.UserID, uc.clock.Now().UTC()); err != nil {
+		return workspace.HRFollowUps{}, err
+	}
+	uc.publish(ctx, claims.OrganizationID, "hr_updated")
+	return uc.hr.GetFollowUps(ctx, claims.OrganizationID)
+}
+
+// SaveDevelopmentFollowUp persists an individual, team, or division development plan draft.
+func (uc *HRUseCase) SaveDevelopmentFollowUp(ctx context.Context, claims auth.Claims, key string, draft workspace.DevelopmentDraft) (workspace.HRFollowUps, error) {
+	key = strings.TrimSpace(key)
+	draft.Goal = strings.TrimSpace(draft.Goal)
+	draft.Evidence = strings.TrimSpace(draft.Evidence)
+	draft.Action = strings.TrimSpace(draft.Action)
+	draft.ReviewDate = strings.TrimSpace(draft.ReviewDate)
+	draft.CompetencyID = strings.TrimSpace(draft.CompetencyID)
+	if key == "" {
+		return workspace.HRFollowUps{}, errs.Validation("Kunci rencana pengembangan wajib diisi.")
+	}
+	if draft.Action == "" {
+		return workspace.HRFollowUps{}, errs.Validation("Aksi rencana pengembangan wajib diisi.")
+	}
+	if _, err := time.Parse("2006-01-02", draft.ReviewDate); err != nil {
+		return workspace.HRFollowUps{}, errs.Validation("Format tanggal tinjauan harus YYYY-MM-DD.")
+	}
+	if draft.Goal == "" && draft.CompetencyID == "" {
+		return workspace.HRFollowUps{}, errs.Validation("Sasaran atau kompetensi prioritas wajib diisi.")
+	}
+	if draft.Level < 1 || draft.Level > 3 {
+		draft.Level = 2
+	}
+	if draft.Target < 1 {
+		draft.Target = 1
+	}
+	raw, _ := json.Marshal(draft)
+	if err := uc.hr.SaveFollowUp(ctx, claims.OrganizationID, "development", key, raw, claims.UserID, uc.clock.Now().UTC()); err != nil {
+		return workspace.HRFollowUps{}, err
+	}
+	uc.publish(ctx, claims.OrganizationID, "hr_updated")
+	return uc.hr.GetFollowUps(ctx, claims.OrganizationID)
 }

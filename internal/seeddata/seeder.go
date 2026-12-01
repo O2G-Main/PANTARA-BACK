@@ -3,6 +3,7 @@ package seeddata
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +37,7 @@ type SeedDeps struct {
 	Decs     port.DecisionRepository
 	Notifs   port.NotificationRepository
 	HR       port.HRRepository
+	Hub      port.HubRepository
 	Hasher   port.PasswordHasher
 	Clock    port.Clock
 }
@@ -258,10 +260,31 @@ func SeedArunika(ctx context.Context, deps SeedDeps, opts SeedOptions) (bool, er
 			return err
 		}
 
+		hanaUser := auth.User{
+			ID:             "usr-member-hana",
+			OrganizationID: ArunikaOrgID,
+			MemberID:       "hana",
+			Email:          "hana@pantara.id",
+			Name:           "Hana Kurniawati",
+			PasswordHash:   pwHash,
+			Role:           auth.RoleMember,
+			IsActive:       true,
+			SessionVersion: 1,
+			NotifyPrefs:    auth.DefaultNotifyPrefs(),
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+		if err := deps.Store.CreateUser(txCtx, hanaUser); err != nil {
+			return err
+		}
+
+		memberDivByID := make(map[string]string, len(ds.Members))
+		memberTypeByID := make(map[string]member.EmploymentType, len(ds.Members))
+		divSeen := make(map[string]bool)
 		for _, m := range ds.Members {
 			m.OrganizationID = ArunikaOrgID
 			if m.Initials == "" {
-				m.Initials = makeInitials(m.Name)
+				m.Initials = member.MakeInitials(m.Name)
 			}
 			if m.Email == "" {
 				m.Email = fmt.Sprintf("%s@pantara.id", m.ID)
@@ -269,6 +292,13 @@ func SeedArunika(ctx context.Context, deps SeedDeps, opts SeedOptions) (bool, er
 			if m.ID == "bima" {
 				m.UserID = bimaUser.ID
 				m.Email = bimaUser.Email
+			} else if m.ID == "hana" {
+				m.UserID = hanaUser.ID
+				m.Email = hanaUser.Email
+			}
+			if div := strings.TrimSpace(m.Division); div != "" {
+				memberDivByID[m.ID] = div
+				divSeen[div] = true
 			}
 			if !m.Access.IsValid() {
 				m.Access = auth.RoleMember
@@ -276,6 +306,7 @@ func SeedArunika(ctx context.Context, deps SeedDeps, opts SeedOptions) (bool, er
 			if !m.EmploymentType.IsValid() {
 				m.EmploymentType = member.EmploymentEmployee
 			}
+			memberTypeByID[m.ID] = m.EmploymentType
 			m.IsActive = true
 			shiftedLeave := make([]string, len(m.LeaveDates))
 			for idx, ld := range m.LeaveDates {
@@ -315,6 +346,19 @@ func SeedArunika(ctx context.Context, deps SeedDeps, opts SeedOptions) (bool, er
 			}
 		}
 
+		if deps.Hub != nil {
+			for div := range divSeen {
+				if err := deps.Hub.UpsertDepartment(txCtx, workspace.Department{
+					ID:             deptID(div),
+					OrganizationID: ArunikaOrgID,
+					Name:           div,
+					Guests:         []string{"hr@pantara.id", "manager@pantara.id"},
+				}, now); err != nil {
+					return err
+				}
+			}
+		}
+
 		for _, t := range ds.Tasks {
 			t.OrganizationID = ArunikaOrgID
 			t.PeriodID = ActivePeriodID
@@ -326,6 +370,7 @@ func SeedArunika(ctx context.Context, deps SeedDeps, opts SeedOptions) (bool, er
 				et.RequestedAt = shiftTimestamp(et.RequestedAt)
 				t.ExtraTime = &et
 			}
+			applyTaskDefaults(&t, memberDivByID, memberTypeByID)
 			t.CreatedBy = adminUser.ID
 			t.UpdatedAt = now
 			if seq := parseCodeNum(t.ID, "TGS-"); seq > maxTaskSeq {
@@ -340,6 +385,14 @@ func SeedArunika(ctx context.Context, deps SeedDeps, opts SeedOptions) (bool, er
 			d.OrganizationID = ArunikaOrgID
 			if d.DecidedBy == "" {
 				d.DecidedBy = managerUser.ID
+			}
+			if !d.Rejected && len(d.MemberIDs) > 0 {
+				for _, mid := range d.MemberIDs {
+					if memberTypeByID[mid] == member.EmploymentFreelancer {
+						d.Offer = true
+						break
+					}
+				}
 			}
 			d.DecidedAt = shiftTimestamp(d.DecidedAt)
 			if seq := parseCodeNum(d.ID, "KPT-"); seq > maxDecSeq {
@@ -493,11 +546,66 @@ func UpgradeArunikaIfPresent(ctx context.Context, deps SeedDeps) (bool, error) {
 			return uErr
 		}
 
+		if _, uErr := deps.Store.GetUserByEmail(txCtx, "hana@pantara.id"); errs.KindOf(uErr) == errs.KindNotFound {
+			pwHash, hErr := deps.Hasher.Hash(DemoPassword)
+			if hErr != nil {
+				return fmt.Errorf("hash demo password: %w", hErr)
+			}
+			hanaUser := auth.User{
+				ID:             "usr-member-hana",
+				OrganizationID: ArunikaOrgID,
+				MemberID:       "hana",
+				Email:          "hana@pantara.id",
+				Name:           "Hana Kurniawati",
+				PasswordHash:   pwHash,
+				Role:           auth.RoleMember,
+				IsActive:       true,
+				SessionVersion: 1,
+				NotifyPrefs:    auth.DefaultNotifyPrefs(),
+				CreatedAt:      now,
+				UpdatedAt:      now,
+			}
+			if cErr := deps.Store.CreateUser(txCtx, hanaUser); cErr != nil {
+				return cErr
+			}
+			changed = true
+		} else if uErr != nil {
+			return uErr
+		}
+
 		existingMembers, mErr := deps.Members.List(txCtx, ArunikaOrgID, activePeriod.ID, true)
 		if mErr != nil {
 			return mErr
 		}
+		memberDivByID := make(map[string]string, len(existingMembers))
+		memberTypeByID := make(map[string]member.EmploymentType, len(existingMembers))
+		existingDepts := make(map[string]bool)
+		if deps.Hub != nil {
+			if depts, dErr := deps.Hub.ListDepartments(txCtx, ArunikaOrgID); dErr == nil {
+				for _, d := range depts {
+					existingDepts[strings.ToLower(strings.TrimSpace(d.Name))] = true
+				}
+			}
+		}
 		for _, m := range existingMembers {
+			if div := strings.TrimSpace(m.Division); div != "" {
+				memberDivByID[m.ID] = div
+				if deps.Hub != nil && !existingDepts[strings.ToLower(div)] {
+					_ = deps.Hub.UpsertDepartment(txCtx, workspace.Department{
+						ID:             deptID(div),
+						OrganizationID: ArunikaOrgID,
+						Name:           div,
+						Guests:         []string{"hr@pantara.id", "manager@pantara.id"},
+					}, now)
+					existingDepts[strings.ToLower(div)] = true
+					changed = true
+				}
+			}
+			if m.EmploymentType.IsValid() {
+				memberTypeByID[m.ID] = m.EmploymentType
+			} else {
+				memberTypeByID[m.ID] = member.EmploymentEmployee
+			}
 			sm, ok := seedMembersByID[m.ID]
 			if !ok {
 				continue
@@ -505,6 +613,11 @@ func UpgradeArunikaIfPresent(ctx context.Context, deps SeedDeps) (bool, error) {
 			dirty := false
 			if sm.EmploymentType == member.EmploymentFreelancer && m.EmploymentType != member.EmploymentFreelancer {
 				m.EmploymentType = member.EmploymentFreelancer
+				memberTypeByID[m.ID] = member.EmploymentFreelancer
+				dirty = true
+			}
+			if m.ID == "hana" && m.UserID == "" {
+				m.UserID = "usr-member-hana"
 				dirty = true
 			}
 			if m.ID == "fikri" && len(m.LeaveRequests) == 0 && len(sm.LeaveRequests) > 0 {
@@ -543,6 +656,7 @@ func UpgradeArunikaIfPresent(ctx context.Context, deps SeedDeps) (bool, error) {
 				extSeed.PeriodID = activePeriod.ID
 				extSeed.DueDate = shiftDate(extSeed.DueDate)
 				extSeed.CreatedAt = shiftTimestamp(extSeed.CreatedAt)
+				applyTaskDefaults(&extSeed, memberDivByID, memberTypeByID)
 				extSeed.CreatedBy = "usr-admin-arunika"
 				extSeed.UpdatedAt = now
 				if err := deps.Tasks.Create(txCtx, extSeed); err != nil {
@@ -569,22 +683,19 @@ func UpgradeArunikaIfPresent(ctx context.Context, deps SeedDeps) (bool, error) {
 		}
 
 		for id, cur := range taskByID {
-			if cur.Status != task.StatusDone {
-				continue
-			}
-			st, ok := seedTasksByID[id]
-			if !ok {
-				continue
-			}
-			dirty := false
-			if cur.CompletedAt == "" && st.CompletedAt != "" {
-				cur.CompletedAt = shiftDate(st.CompletedAt)
-				dirty = true
-			}
-			if cur.QualityScore == nil && st.QualityScore != nil {
-				q := *st.QualityScore
-				cur.QualityScore = &q
-				dirty = true
+			dirty := applyTaskDefaults(&cur, memberDivByID, memberTypeByID)
+			if cur.Status == task.StatusDone {
+				if st, ok := seedTasksByID[id]; ok {
+					if cur.CompletedAt == "" && st.CompletedAt != "" {
+						cur.CompletedAt = shiftDate(st.CompletedAt)
+						dirty = true
+					}
+					if cur.QualityScore == nil && st.QualityScore != nil {
+						q := *st.QualityScore
+						cur.QualityScore = &q
+						dirty = true
+					}
+				}
 			}
 			if dirty {
 				cur.UpdatedAt = now
@@ -602,21 +713,68 @@ func UpgradeArunikaIfPresent(ctx context.Context, deps SeedDeps) (bool, error) {
 	return changed, nil
 }
 
-func makeInitials(name string) string {
-	parts := strings.Fields(strings.TrimSpace(name))
-	if len(parts) == 0 {
-		return "NA"
+func deptID(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return ""
 	}
-	if len(parts) == 1 {
-		r := []rune(parts[0])
-		if len(r) >= 2 {
-			return strings.ToUpper(string(r[:2]))
+	return "div-" + strings.ReplaceAll(url.PathEscape(trimmed), "+", "%2B")
+}
+
+func inferDeptFromAssignments(asgns []task.Assignment, divByMember map[string]string) string {
+	if len(asgns) == 0 {
+		return ""
+	}
+	var unique string
+	for _, a := range asgns {
+		div := divByMember[a.MemberID]
+		if div == "" {
+			return ""
 		}
-		return strings.ToUpper(string(r))
+		if unique == "" {
+			unique = div
+		} else if unique != div {
+			return ""
+		}
 	}
-	first := []rune(parts[0])[0]
-	last := []rune(parts[len(parts)-1])[0]
-	return strings.ToUpper(string([]rune{first, last}))
+	return deptID(unique)
+}
+
+func hasFreelancerAssignee(asgns []task.Assignment, types map[string]member.EmploymentType) bool {
+	for _, a := range asgns {
+		if types[a.MemberID] == member.EmploymentFreelancer {
+			return true
+		}
+	}
+	return false
+}
+
+func applyTaskDefaults(t *task.Task, divByMember map[string]string, types map[string]member.EmploymentType) bool {
+	dirty := false
+	if t.DepartmentID == "" {
+		if inferred := inferDeptFromAssignments(t.Assignments, divByMember); inferred != "" {
+			t.DepartmentID = inferred
+			dirty = true
+		}
+	}
+	if t.Status == task.StatusWaiting && !t.Proposal && hasFreelancerAssignee(t.Assignments, types) {
+		t.Proposal = true
+		dirty = true
+	}
+	if !t.WorkStage.IsValid() {
+		switch t.Status {
+		case task.StatusDone:
+			t.WorkStage = task.WorkStageDone
+			dirty = true
+		case task.StatusRunning:
+			t.WorkStage = task.WorkStageDoing
+			dirty = true
+		case task.StatusWaiting:
+			t.WorkStage = task.WorkStageTodo
+			dirty = true
+		}
+	}
+	return dirty
 }
 
 func shiftDateBy(ymd string, days int) string {

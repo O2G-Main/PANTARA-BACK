@@ -6,12 +6,14 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Orang2-BU/pantara-back/internal/application/port"
 	"github.com/Orang2-BU/pantara-back/internal/application/usecase"
 	"github.com/go-chi/chi/v5"
 )
 
 type analyticsHandlers struct {
-	uc *usecase.ReportAndNotifUseCase
+	uc  *usecase.ReportAndNotifUseCase
+	bus port.EventBus
 }
 
 func (h *analyticsHandlers) listDecisions(w http.ResponseWriter, r *http.Request) {
@@ -92,7 +94,8 @@ func (h *analyticsHandlers) relationGraph(w http.ResponseWriter, r *http.Request
 
 func (h *analyticsHandlers) listNotifications(w http.ResponseWriter, r *http.Request) {
 	claims := mustClaims(r.Context())
-	notices, err := h.uc.ListNotifications(r.Context(), claims)
+	periodID := r.URL.Query().Get("periodId")
+	notices, err := h.uc.ListNotifications(r.Context(), claims, periodID)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -112,7 +115,8 @@ func (h *analyticsHandlers) markNotificationRead(w http.ResponseWriter, r *http.
 
 func (h *analyticsHandlers) markAllNotificationsRead(w http.ResponseWriter, r *http.Request) {
 	claims := mustClaims(r.Context())
-	if err := h.uc.MarkAllRead(r.Context(), claims); err != nil {
+	periodID := r.URL.Query().Get("periodId")
+	if err := h.uc.MarkAllRead(r.Context(), claims, periodID); err != nil {
 		writeError(w, r, err)
 		return
 	}
@@ -126,6 +130,7 @@ func (h *analyticsHandlers) streamNotifications(w http.ResponseWriter, r *http.R
 		return
 	}
 	claims := mustClaims(r.Context())
+	periodID := r.URL.Query().Get("periodId")
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
 
@@ -136,7 +141,7 @@ func (h *analyticsHandlers) streamNotifications(w http.ResponseWriter, r *http.R
 
 	lastPayload := ""
 	sendSnapshot := func() {
-		notices, err := h.uc.ListNotifications(r.Context(), claims)
+		notices, err := h.uc.ListNotifications(r.Context(), claims, periodID)
 		if err != nil {
 			return
 		}
@@ -157,7 +162,14 @@ func (h *analyticsHandlers) streamNotifications(w http.ResponseWriter, r *http.R
 	flusher.Flush()
 	sendSnapshot()
 
-	syncTicker := time.NewTicker(8 * time.Second)
+	var busCh <-chan port.Event
+	if h.bus != nil {
+		var unsub func()
+		busCh, unsub = h.bus.Subscribe(claims.OrganizationID)
+		defer unsub()
+	}
+
+	syncTicker := time.NewTicker(45 * time.Second)
 	pingTicker := time.NewTicker(25 * time.Second)
 	defer syncTicker.Stop()
 	defer pingTicker.Stop()
@@ -166,6 +178,14 @@ func (h *analyticsHandlers) streamNotifications(w http.ResponseWriter, r *http.R
 		select {
 		case <-r.Context().Done():
 			return
+		case evt := <-busCh:
+			evtPayload, _ := json.Marshal(evt)
+			if evt.Type == "" {
+				evt.Type = "message"
+			}
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evt.Type, string(evtPayload))
+			flusher.Flush()
+			sendSnapshot()
 		case <-syncTicker.C:
 			sendSnapshot()
 		case <-pingTicker.C:

@@ -152,3 +152,70 @@ type HRRequest struct {
 	Handled        bool   `json:"handled,omitempty"`
 	Read           bool   `json:"read"`
 }
+
+// Department represents a division collaboration hub and external guest invitees.
+type Department struct {
+	ID             string   `json:"id"`
+	OrganizationID string   `json:"organizationId,omitempty"`
+	Name           string   `json:"name"`
+	Guests         []string `json:"guests"`
+}
+
+// Announcement is a workspace-wide broadcast post published in the Collaboration Hub.
+type Announcement struct {
+	ID             string `json:"id"`
+	OrganizationID string `json:"organizationId,omitempty"`
+	Title          string `json:"title"`
+	Body           string `json:"body"`
+	Author         string `json:"author"`
+	Email          string `json:"email"`
+	At             string `json:"at"`
+}
+
+// DirectoryEntry exposes minimal name/email/role info for Collaboration Hub participant picking.
+type DirectoryEntry struct {
+	Email    string `json:"email"`
+	Name     string `json:"name"`
+	Role     string `json:"role"`
+	MemberID string `json:"memberId,omitempty"`
+}
+
+// ContractProfile records fixed-term contract state and optional end date per member.
+type ContractProfile struct {
+	FixedTerm bool   `json:"fixedTerm"`
+	EndDate   string `json:"endDate"`
+}
+
+// ContractDraft records an HR contract renewal follow-up draft per (memberId, YYYY-MM).
+type ContractDraft struct {
+	Outcome  string `json:"outcome"`
+	Reason   string `json:"reason"`
+	Evidence string `json:"evidence"`
+}
+
+// DevelopmentDraft records an HR individual or group competency development plan draft.
+type DevelopmentDraft struct {
+	Goal         string `json:"goal"`
+	Evidence     string `json:"evidence"`
+	Action       string `json:"action"`
+	ReviewDate   string `json:"reviewDate"`
+	CompetencyID string `json:"competencyId"`
+	Level        int    `json:"level"`
+	Target       int    `json:"target"`
+}
+
+// HRFollowUps aggregates contract, renewal, and development drafts synced via HR History.
+type HRFollowUps struct {
+	Contracts   map[string]ContractProfile  `json:"contracts"`
+	Renewals    map[string]ContractDraft    `json:"renewals"`
+	Development map[string]DevelopmentDraft `json:"development"`
+}
+
+// EmptyHRFollowUps initializes non-nil maps matching frontend emptyFollowUps.
+func EmptyHRFollowUps() HRFollowUps {
+	return HRFollowUps{
+		Contracts:   map[string]ContractProfile{},
+		Renewals:    map[string]ContractDraft{},
+		Development: map[string]DevelopmentDraft{},
+	}
+}

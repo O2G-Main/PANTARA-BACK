@@ -23,6 +23,7 @@ import (
 type Container struct {
 	Store         *sqlstore.Store
 	Security      *cache.SecurityStore
+	EventBus      *cache.EventBroker
 	AuthUC        *usecase.AuthUseCase
 	WorkspaceUC   *usecase.WorkspaceUseCase
 	CatalogUC     *usecase.CatalogUseCase
@@ -30,6 +31,7 @@ type Container struct {
 	SelfUC        *usecase.SelfUseCase
 	ReportNotifUC *usecase.ReportAndNotifUseCase
 	HRUC          *usecase.HRUseCase
+	HubUC         *usecase.HubUseCase
 	Handler       http.Handler
 	Clock         port.Clock
 	Hasher        port.PasswordHasher
@@ -51,6 +53,7 @@ func NewContainer(cfg config.Config, store *sqlstore.Store, clock port.Clock, lo
 	hasher := security.Argon2Hasher{}
 	tokens := security.NewJWTTokenService(cfg.JWTSecret)
 	secStore := cache.NewSecurityStore(cfg.RedisURL)
+	eventBus := cache.NewEventBroker(cfg.RedisURL)
 	mlr := &mailer.DevSMTPMailer{
 		Host: cfg.SMTPHost,
 		Port: strconv.Itoa(cfg.SMTPPort),
@@ -68,14 +71,16 @@ func NewContainer(cfg config.Config, store *sqlstore.Store, clock port.Clock, lo
 	decs := sqlstore.DecisionRepo{Store: store}
 	notifs := sqlstore.NotificationRepo{Store: store}
 	hr := sqlstore.HRRepo{Store: store}
+	hub := sqlstore.HubRepo{Store: store}
 
 	authUC := usecase.NewAuthUseCase(store, store, store, secStore, hasher, tokens, mlr, clock, cfg.AppBaseURL)
-	wsUC := usecase.NewWorkspaceUseCase(store, store, comps, members, projects, tasks, decs, store, hr, tokens, mlr, clock, cfg.AppBaseURL)
-	catUC := usecase.NewCatalogUseCase(store, store, comps, members, projects, tasks, store, notifs, hr, tokens, mlr, secStore, clock, cfg.AppBaseURL)
-	taskUC := usecase.NewTaskUseCase(store, store, comps, members, projects, tasks, decs, store, notifs, analyzer, clock)
-	selfUC := usecase.NewSelfUseCase(store, store, members, tasks, store, notifs, hr, clock)
-	repUC := usecase.NewReportAndNotifUseCase(store, comps, members, projects, tasks, decs, notifs, hr, clock)
-	hrUC := usecase.NewHRUseCase(store, store, members, tasks, store, notifs, hr, clock)
+	hubUC := usecase.NewHubUseCase(store, store, members, hr, hub, store, notifs, eventBus, clock)
+	wsUC := usecase.NewWorkspaceUseCase(store, store, comps, members, projects, tasks, decs, store, hr, hub, hubUC, eventBus, tokens, mlr, clock, cfg.AppBaseURL)
+	catUC := usecase.NewCatalogUseCase(store, store, comps, members, projects, tasks, store, notifs, hr, tokens, mlr, secStore, eventBus, clock, cfg.AppBaseURL)
+	taskUC := usecase.NewTaskUseCase(store, store, comps, members, projects, tasks, decs, store, notifs, analyzer, eventBus, clock)
+	selfUC := usecase.NewSelfUseCase(store, store, members, tasks, store, notifs, hr, eventBus, clock)
+	repUC := usecase.NewReportAndNotifUseCase(store, comps, members, projects, tasks, decs, store, notifs, hr, eventBus, clock)
+	hrUC := usecase.NewHRUseCase(store, store, members, tasks, store, notifs, hr, hub, eventBus, clock)
 
 	handler := httpadapter.NewRouter(httpadapter.RouterDeps{
 		AuthUC:             authUC,
@@ -85,6 +90,8 @@ func NewContainer(cfg config.Config, store *sqlstore.Store, clock port.Clock, lo
 		SelfUC:             selfUC,
 		ReportNotifUC:      repUC,
 		HRUC:               hrUC,
+		HubUC:              hubUC,
+		EventBus:           eventBus,
 		Security:           secStore,
 		HealthCheck:        store.Ping,
 		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
@@ -98,6 +105,7 @@ func NewContainer(cfg config.Config, store *sqlstore.Store, clock port.Clock, lo
 	return &Container{
 		Store:         store,
 		Security:      secStore,
+		EventBus:      eventBus,
 		AuthUC:        authUC,
 		WorkspaceUC:   wsUC,
 		CatalogUC:     catUC,
@@ -105,6 +113,7 @@ func NewContainer(cfg config.Config, store *sqlstore.Store, clock port.Clock, lo
 		SelfUC:        selfUC,
 		ReportNotifUC: repUC,
 		HRUC:          hrUC,
+		HubUC:         hubUC,
 		Handler:       handler,
 		Clock:         clock,
 		Hasher:        hasher,
@@ -122,6 +131,7 @@ func (c *Container) SeedIfEmpty(ctx context.Context, fixedDates bool) (bool, err
 		Decs:     sqlstore.DecisionRepo{Store: c.Store},
 		Notifs:   sqlstore.NotificationRepo{Store: c.Store},
 		HR:       sqlstore.HRRepo{Store: c.Store},
+		Hub:      sqlstore.HubRepo{Store: c.Store},
 		Hasher:   c.Hasher,
 		Clock:    c.Clock,
 	}, seeddata.SeedOptions{FixedDates: fixedDates})
@@ -138,16 +148,22 @@ func (c *Container) UpgradeArunikaIfPresent(ctx context.Context) (bool, error) {
 		Decs:     sqlstore.DecisionRepo{Store: c.Store},
 		Notifs:   sqlstore.NotificationRepo{Store: c.Store},
 		HR:       sqlstore.HRRepo{Store: c.Store},
+		Hub:      sqlstore.HubRepo{Store: c.Store},
 		Hasher:   c.Hasher,
 		Clock:    c.Clock,
 	})
 }
 
-// Close shuts down Redis and database pools gracefully.
+// Close shuts down Redis, event broker, and database pools gracefully.
 func (c *Container) Close() error {
 	var err error
+	if c.EventBus != nil {
+		if bErr := c.EventBus.Close(); bErr != nil {
+			err = fmt.Errorf("close event broker: %w", bErr)
+		}
+	}
 	if c.Security != nil {
-		if rErr := c.Security.Close(); rErr != nil {
+		if rErr := c.Security.Close(); rErr != nil && err == nil {
 			err = fmt.Errorf("close redis: %w", rErr)
 		}
 	}

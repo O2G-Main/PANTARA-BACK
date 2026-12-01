@@ -53,14 +53,22 @@ func (s *SecurityStore) Close() error {
 	return s.client.Close()
 }
 
+var fixedWindowIncrScript = goredis.NewScript(`
+local current = redis.call("INCR", KEYS[1])
+if current == 1 then
+	redis.call("PEXPIRE", KEYS[1], ARGV[1])
+end
+return current
+`)
+
 func (s *SecurityStore) AllowRate(ctx context.Context, key string, limit int, window time.Duration) (bool, error) {
 	if s.client != nil {
-		rKey := "rl:" + key
-		pipe := s.client.TxPipeline()
-		incr := pipe.Incr(ctx, rKey)
-		pipe.Expire(ctx, rKey, window)
-		if _, err := pipe.Exec(ctx); err == nil {
-			return int(incr.Val()) <= limit, nil
+		ms := window.Milliseconds()
+		if ms <= 0 {
+			ms = 1000
+		}
+		if res, err := fixedWindowIncrScript.Run(ctx, s.client, []string{"rl:" + key}, ms).Int64(); err == nil {
+			return int(res) <= limit, nil
 		}
 	}
 	return s.mem.allowRate(key, limit, window), nil

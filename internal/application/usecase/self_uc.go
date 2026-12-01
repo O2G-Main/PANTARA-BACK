@@ -33,6 +33,7 @@ type SelfUseCase struct {
 	auth    port.AuthRepository
 	notifs  port.NotificationRepository
 	hr      port.HRRepository
+	bus     port.EventBus
 	clock   port.Clock
 }
 
@@ -44,6 +45,7 @@ func NewSelfUseCase(
 	authRepo port.AuthRepository,
 	notifs port.NotificationRepository,
 	hr port.HRRepository,
+	bus port.EventBus,
 	clock port.Clock,
 ) *SelfUseCase {
 	return &SelfUseCase{
@@ -54,7 +56,14 @@ func NewSelfUseCase(
 		auth:    authRepo,
 		notifs:  notifs,
 		hr:      hr,
+		bus:     bus,
 		clock:   clock,
+	}
+}
+
+func (uc *SelfUseCase) publish(ctx context.Context, orgID, evtType, taskID string) {
+	if uc.bus != nil {
+		uc.bus.Publish(ctx, port.Event{OrganizationID: orgID, Type: evtType, TaskID: taskID})
 	}
 }
 
@@ -96,11 +105,8 @@ func (uc *SelfUseCase) GetOverview(ctx context.Context, claims auth.Claims) (Sel
 	}
 	mine := make([]task.Task, 0)
 	for _, t := range allTasks {
-		for _, a := range t.Assignments {
-			if a.MemberID == memberID {
-				mine = append(mine, t)
-				break
-			}
+		if t.CanMemberRead(memberID) {
+			mine = append(mine, t)
 		}
 	}
 	return SelfOverview{
@@ -223,12 +229,30 @@ func (uc *SelfUseCase) RespondAssignment(ctx context.Context, claims auth.Claims
 
 		if accept {
 			t.Status = task.StatusRunning
+			t.Proposal = false
+			if !t.WorkStage.IsValid() || t.WorkStage == task.WorkStageDone {
+				t.WorkStage = task.WorkStageTodo
+			}
 			t.ResponseReason = ""
+			t.Activity = append(t.Activity, task.ActivityEntry{
+				ID:    uuid.NewString(),
+				Actor: claims.Name,
+				Text:  "Penugasan diterima",
+				At:    now.Format(time.RFC3339),
+			})
 		} else {
 			t.Status = task.StatusOpen
+			t.Proposal = false
+			t.WorkStage = ""
 			t.Assignments = []task.Assignment{}
 			t.ResponseReason = reason
 			t.RemainingHours = t.EffortOrRemaining()
+			t.Activity = append(t.Activity, task.ActivityEntry{
+				ID:    uuid.NewString(),
+				Actor: claims.Name,
+				Text:  "Tawaran ditolak · " + reason,
+				At:    now.Format(time.RFC3339),
+			})
 		}
 		t.UpdatedAt = now
 		if err := uc.tasks.Update(txCtx, t); err != nil {
@@ -266,6 +290,10 @@ func (uc *SelfUseCase) RespondAssignment(ctx context.Context, claims auth.Claims
 	for _, n := range managerNotices {
 		_ = uc.notifs.Upsert(ctx, n)
 	}
+	uc.publish(ctx, claims.OrganizationID, "task_updated", updated.ID)
+	if len(managerNotices) > 0 {
+		uc.publish(ctx, claims.OrganizationID, "notification", updated.ID)
+	}
 	return updated, nil
 }
 
@@ -301,14 +329,26 @@ func (uc *SelfUseCase) UpdateProgress(ctx context.Context, claims auth.Claims, t
 				return errs.Validation("Isi jam aktual lebih dari 0 saat menandai selesai.")
 			}
 			t.Status = task.StatusDone
+			t.Proposal = false
+			t.WorkStage = task.WorkStageDone
 			t.ActualHours = actualHours
 			t.CompletedAt = uc.todayString()
 			t.RemainingHours = 0
+			t.Activity = append(t.Activity, task.ActivityEntry{
+				ID:    uuid.NewString(),
+				Actor: claims.Name,
+				Text:  "Selesai",
+				At:    now.Format(time.RFC3339),
+			})
 		} else if remainingHours != nil {
 			if *remainingHours < 0 || *remainingHours > 60 {
 				return errs.Validation("Sisa jam harus antara 0 dan 60.")
 			}
 			t.Status = task.StatusRunning
+			t.Proposal = false
+			if !t.WorkStage.IsValid() || t.WorkStage == task.WorkStageTodo {
+				t.WorkStage = task.WorkStageDoing
+			}
 			t.RemainingHours = *remainingHours
 		}
 		t.UpdatedAt = now
@@ -318,6 +358,9 @@ func (uc *SelfUseCase) UpdateProgress(ctx context.Context, claims auth.Claims, t
 		updated = t
 		return nil
 	})
+	if err == nil {
+		uc.publish(ctx, claims.OrganizationID, "task_updated", updated.ID)
+	}
 	return updated, err
 }
 
@@ -402,6 +445,10 @@ func (uc *SelfUseCase) RequestExtraTime(ctx context.Context, claims auth.Claims,
 	for _, n := range managerNotices {
 		_ = uc.notifs.Upsert(ctx, n)
 	}
+	uc.publish(ctx, claims.OrganizationID, "task_updated", updated.ID)
+	if len(managerNotices) > 0 {
+		uc.publish(ctx, claims.OrganizationID, "notification", updated.ID)
+	}
 	return updated, nil
 }
 
@@ -481,12 +528,8 @@ func (uc *SelfUseCase) RequestTaskChange(ctx context.Context, claims auth.Claims
 
 		users, _ := uc.auth.ListUsersByOrg(txCtx, claims.OrganizationID)
 		for _, u := range users {
-			if !u.IsActive || (!u.Role.CanManage() && !u.Role.IsHR()) {
+			if !u.IsActive || !u.Role.CanManage() {
 				continue
-			}
-			href := "/tugas/" + t.ID
-			if u.Role.IsHR() {
-				href = "/hr/inbox"
 			}
 			notices = append(notices, notification.Notice{
 				ID:             fmt.Sprintf("chg-%s-%d", t.ID, now.UnixNano()),
@@ -494,7 +537,7 @@ func (uc *SelfUseCase) RequestTaskChange(ctx context.Context, claims auth.Claims
 				UserID:         u.ID,
 				Title:          "Permintaan perubahan: " + t.Title,
 				Subtitle:       fmt.Sprintf("%s: %s", m.Name, reason),
-				Href:           href,
+				Href:           "/tugas/" + t.ID,
 				Kind:           notification.KindTaskResponse,
 				CreatedAt:      now.UTC(),
 			})
@@ -506,6 +549,11 @@ func (uc *SelfUseCase) RequestTaskChange(ctx context.Context, claims auth.Claims
 	}
 	for _, n := range notices {
 		_ = uc.notifs.Upsert(ctx, n)
+	}
+	uc.publish(ctx, claims.OrganizationID, "task_updated", updated.ID)
+	uc.publish(ctx, claims.OrganizationID, "hr_updated", updated.ID)
+	if len(notices) > 0 {
+		uc.publish(ctx, claims.OrganizationID, "notification", updated.ID)
 	}
 	return updated, nil
 }
@@ -581,5 +629,7 @@ func (uc *SelfUseCase) CreateLeaveRequest(ctx context.Context, claims auth.Claim
 	for _, n := range notices {
 		_ = uc.notifs.Upsert(ctx, n)
 	}
+	uc.publish(ctx, claims.OrganizationID, "hr_updated", "")
+	uc.publish(ctx, claims.OrganizationID, "notification", "")
 	return updatedMember, nil
 }

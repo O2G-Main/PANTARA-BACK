@@ -1098,3 +1098,273 @@ func TestCorporateFirstAndHRWorkflows(t *testing.T) {
 		t.Fatalf("admin bootstrap failed: %d", rAdmBoot.StatusCode)
 	}
 }
+
+func TestHubWorkflowFollowUpsAndNotifications(t *testing.T) {
+	env := newTestEnv(t, true)
+	adminTok, _, _, _ := env.login("krisna@pantara.id", seeddata.DemoPassword)
+	mgrTok, _, _, _ := env.login("manajer@pantara.id", seeddata.DemoPassword)
+	hrTok, _, _, _ := env.login("hr@pantara.id", seeddata.DemoPassword)
+	bimaTok, _, _, _ := env.login("bima@pantara.id", seeddata.DemoPassword)
+	hanaTok, _, _, _ := env.login("hana@pantara.id", seeddata.DemoPassword)
+
+	// 1. Live SSE pub/sub stream receives notification events promptly on mutation
+	sseReq, _ := http.NewRequest("GET", env.server.URL+"/api/v1/notifications/stream", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+bimaTok)
+	sseResp, sseErr := http.DefaultClient.Do(sseReq)
+	if sseErr != nil {
+		t.Fatalf("open sse stream: %v", sseErr)
+	}
+	defer sseResp.Body.Close()
+
+	// 2. Freelancer proposal semantics + Bootstrap RBAC isolation
+	rTProp, bTProp := env.do("POST", "/api/v1/tasks", mgrTok, nil, map[string]any{
+		"projectId":    "klinik",
+		"departmentId": "div-Operasional",
+		"title":        "Tawaran Modul Freelancer Hub",
+		"description":  "Implementasi tampilan papan kerja dan integrasi notifikasi tugas freelancer.",
+		"dueDate":      time.Now().AddDate(0, 0, 5).Format("2006-01-02"),
+		"priority":     "normal",
+		"draft":        false,
+	})
+	if rTProp.StatusCode != http.StatusCreated {
+		t.Fatalf("create task with departmentId failed: %d %s", rTProp.StatusCode, string(bTProp))
+	}
+	var tPropResp struct{ Task struct{ ID string `json:"id"` } `json:"task"` }
+	_ = json.Unmarshal(bTProp, &tPropResp)
+	propTaskID := tPropResp.Task.ID
+
+	_, _ = env.do("PUT", "/api/v1/tasks/"+propTaskID+"/confirm-dna", mgrTok, nil, map[string]any{
+		"requirements": []map[string]any{{"competencyId": "react", "level": 1, "p": 1.0, "quote": "tampilan papan kerja"}},
+		"complexity": 2, "effortHours": 4, "effortSize": "S", "dependencies": []any{},
+	})
+	rCand, bCand := env.do("GET", "/api/v1/tasks/"+propTaskID+"/candidates?preset=seimbang", mgrTok, nil, nil)
+	if rCand.StatusCode != http.StatusOK {
+		t.Fatalf("candidates lookup failed: %d %s", rCand.StatusCode, string(bCand))
+	}
+	readHanaBefore := func() float64 {
+		rSim, bSim := env.do("POST", "/api/v1/tasks/TGS-0142/simulate", mgrTok, nil, map[string]any{
+			"assignments": []map[string]any{{"memberId": "hana", "hours": 4}},
+		})
+		if rSim.StatusCode != http.StatusOK {
+			t.Fatalf("simulate failed: %d %s", rSim.StatusCode, string(bSim))
+		}
+		var simParsed struct {
+			Simulation struct {
+				Rows []struct {
+					Member struct{ ID string `json:"id"` } `json:"member"`
+					Before float64                        `json:"before"`
+				} `json:"rows"`
+			} `json:"simulation"`
+		}
+		_ = json.Unmarshal(bSim, &simParsed)
+		for _, r := range simParsed.Simulation.Rows {
+			if r.Member.ID == "hana" {
+				return r.Before
+			}
+		}
+		t.Fatalf("hana missing from simulate rows")
+		return 0
+	}
+	hanaBeforeAssign := readHanaBefore()
+
+	rAsgHana, bAsgHana := env.do("POST", "/api/v1/tasks/"+propTaskID+"/assign", mgrTok, nil, map[string]any{
+		"assignments": []map[string]any{{"memberId": "hana", "hours": 4}},
+		"preset":      "seimbang",
+		"reasonCode":  "lainnya",
+		"note":        "Uji tawaran freelancer proposal.",
+	})
+	if rAsgHana.StatusCode != http.StatusOK || !strings.Contains(string(bAsgHana), `"proposal":true`) || !strings.Contains(string(bAsgHana), `"offer":true`) {
+		t.Fatalf("expected freelancer proposal=true & offer=true: %d %s", rAsgHana.StatusCode, string(bAsgHana))
+	}
+	// Simulate another open task: Hana's 'before' allocated hours must not increase while propTaskID is still a proposal
+	if hanaDuringProposal := readHanaBefore(); hanaDuringProposal != hanaBeforeAssign {
+		t.Fatalf("expected Hana allocated unchanged while proposal pending (before=%.2f during=%.2f)", hanaBeforeAssign, hanaDuringProposal)
+	}
+
+	// Hana bootstrap must NOT expose unassigned tasks or HR follow-ups/requests
+	rHanaBoot, bHanaBoot := env.do("GET", "/api/v1/workspace/bootstrap", hanaTok, nil, nil)
+	if rHanaBoot.StatusCode != http.StatusOK {
+		t.Fatalf("hana bootstrap failed: %d %s", rHanaBoot.StatusCode, string(bHanaBoot))
+	}
+	if strings.Contains(string(bHanaBoot), `"TGS-0142"`) || strings.Contains(string(bHanaBoot), `"hrRequests"`) || strings.Contains(string(bHanaBoot), `"CUTI-fikri-1"`) {
+		t.Fatalf("RBAC leak in member bootstrap: %s", string(bHanaBoot))
+	}
+
+	// Hana cannot move Kanban workflow before accepting proposal
+	rPreWf, _ := env.do("PATCH", "/api/v1/tasks/"+propTaskID+"/workflow", hanaTok, nil, map[string]any{"stage": "doing"})
+	if rPreWf.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 moving unaccepted proposal workflow, got %d", rPreWf.StatusCode)
+	}
+
+	// Hana accepts -> proposal becomes false, workflow moves doing -> blocked -> done
+	rAccHana, bAccHana := env.do("POST", "/api/v1/saya/tasks/"+propTaskID+"/respond", hanaTok, nil, map[string]any{"accept": true})
+	if rAccHana.StatusCode != http.StatusOK || strings.Contains(string(bAccHana), `"proposal":true`) {
+		t.Fatalf("expected proposal cleared on accept: %d %s", rAccHana.StatusCode, string(bAccHana))
+	}
+	if rBlkShort, _ := env.do("PATCH", "/api/v1/tasks/"+propTaskID+"/workflow", hanaTok, nil, map[string]any{"stage": "blocked", "reason": "kurang"}); rBlkShort.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on short blocked reason, got %d", rBlkShort.StatusCode)
+	}
+	rBlk, bBlk := env.do("PATCH", "/api/v1/tasks/"+propTaskID+"/workflow", hanaTok, nil, map[string]any{
+		"stage": "blocked", "reason": "Menunggu kredensial staging dari tim infra.",
+	})
+	if rBlk.StatusCode != http.StatusOK || !strings.Contains(string(bBlk), `"workStage":"blocked"`) {
+		t.Fatalf("expected blocked stage update: %d %s", rBlk.StatusCode, string(bBlk))
+	}
+	if _, bMgrNotifs := env.do("GET", "/api/v1/notifications", mgrTok, nil, nil); !strings.Contains(string(bMgrNotifs), "blocked-"+propTaskID) {
+		t.Fatalf("expected blocked-%s notification for manager, got %s", propTaskID, string(bMgrNotifs))
+	}
+	// Non-assignee Bima cannot mutate Hana's workflow
+	if rBimaForb, _ := env.do("PATCH", "/api/v1/tasks/"+propTaskID+"/workflow", bimaTok, nil, map[string]any{"stage": "doing"}); rBimaForb.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on non-assignee workflow move, got %d", rBimaForb.StatusCode)
+	}
+
+	// 3. Task Comments & @mention read access + Notification
+	rCmt, bCmt := env.do("POST", "/api/v1/tasks/"+propTaskID+"/comments", mgrTok, nil, map[string]any{
+		"text":     "Tolong cek endpoint webhook @Bima Pradana",
+		"mentions": []string{"bima"},
+	})
+	if rCmt.StatusCode != http.StatusCreated || !strings.Contains(string(bCmt), `"bima"`) {
+		t.Fatalf("add comment failed: %d %s", rCmt.StatusCode, string(bCmt))
+	}
+	if rBimaRead, _ := env.do("GET", "/api/v1/tasks/"+propTaskID, bimaTok, nil, nil); rBimaRead.StatusCode != http.StatusOK {
+		t.Fatalf("expected mentioned member Bima to read task, got %d", rBimaRead.StatusCode)
+	}
+
+	// Complete workflow -> blocked notification auto-clears
+	rDoneWf, bDoneWf := env.do("PATCH", "/api/v1/tasks/"+propTaskID+"/workflow", hanaTok, nil, map[string]any{"stage": "done", "actualHours": 3.5})
+	if rDoneWf.StatusCode != http.StatusOK || !strings.Contains(string(bDoneWf), `"status":"selesai"`) {
+		t.Fatalf("complete via workflow failed: %d %s", rDoneWf.StatusCode, string(bDoneWf))
+	}
+	if _, bMgrAfterDone := env.do("GET", "/api/v1/notifications", mgrTok, nil, nil); strings.Contains(string(bMgrAfterDone), "blocked-"+propTaskID) {
+		t.Fatalf("expected blocked-%s cleared after done", propTaskID)
+	}
+
+	// 4. Collaboration Hub: Divisions sync to Departments + Announcements + Guests
+	if rDiv, _ := env.do("POST", "/api/v1/hr/divisions", hrTok, nil, map[string]any{"name": "Operasional"}); rDiv.StatusCode != http.StatusCreated {
+		t.Fatalf("create division failed: %d", rDiv.StatusCode)
+	}
+	rHub, bHub := env.do("GET", "/api/v1/hub", mgrTok, nil, nil)
+	if rHub.StatusCode != http.StatusOK || !strings.Contains(string(bHub), `"departments"`) {
+		t.Fatalf("GET /hub failed: %d %s", rHub.StatusCode, string(bHub))
+	}
+	rAnn, bAnn := env.do("POST", "/api/v1/hub/announcements", hrTok, nil, map[string]any{
+		"title": "Jadwal Libur Nasional",
+		"body":  "Kantor libur hari Jumat; freelancer silakan atur jadwal serah terima.",
+	})
+	if rAnn.StatusCode != http.StatusCreated {
+		t.Fatalf("create announcement failed: %d %s", rAnn.StatusCode, string(bAnn))
+	}
+	var annResp struct{ Announcement struct{ ID string `json:"id"` } `json:"announcement"` }
+	_ = json.Unmarshal(bAnn, &annResp)
+	// Non-author Bima cannot delete; Manager can withdraw HR announcement
+	if rDelBima, _ := env.do("DELETE", "/api/v1/hub/announcements/"+annResp.Announcement.ID, bimaTok, nil, nil); rDelBima.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for member deleting announcement, got %d", rDelBima.StatusCode)
+	}
+	if rDelMgr, _ := env.do("DELETE", "/api/v1/hub/announcements/"+annResp.Announcement.ID, mgrTok, nil, nil); rDelMgr.StatusCode != http.StatusOK {
+		t.Fatalf("expected manager delete announcement 200, got %d", rDelMgr.StatusCode)
+	}
+
+	// Add Hub guest on seeded division hub
+	var hubParsed struct{ Departments []struct{ ID string `json:"id"` } `json:"departments"` }
+	_ = json.Unmarshal(bHub, &hubParsed)
+	if len(hubParsed.Departments) == 0 {
+		t.Fatalf("expected seeded departments in hub")
+	}
+	rGuest, bGuest := env.do("PUT", "/api/v1/hub/departments/"+hubParsed.Departments[0].ID+"/guests", hrTok, nil, map[string]any{
+		"email": "bima@pantara.id", "add": true,
+	})
+	if rGuest.StatusCode != http.StatusOK || !strings.Contains(string(bGuest), "bima@pantara.id") {
+		t.Fatalf("set hub guest failed: %d %s", rGuest.StatusCode, string(bGuest))
+	}
+
+	// 5. HR Follow-Ups persistence & RBAC
+	if rForbFU, _ := env.do("GET", "/api/v1/hr/follow-ups", mgrTok, nil, nil); rForbFU.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-HR GET /hr/follow-ups, got %d", rForbFU.StatusCode)
+	}
+	rCon, bCon := env.do("PUT", "/api/v1/hr/follow-ups/contracts/hana", hrTok, nil, map[string]any{
+		"fixedTerm": true, "endDate": "2026-12-31",
+	})
+	if rCon.StatusCode != http.StatusOK || !strings.Contains(string(bCon), `"2026-12-31"`) {
+		t.Fatalf("save contract follow-up failed: %d %s", rCon.StatusCode, string(bCon))
+	}
+	rRen, bRen := env.do("PUT", "/api/v1/hr/follow-ups/renewals", hrTok, nil, map[string]any{
+		"key": `["hana","2026-10"]`, "outcome": "renew", "reason": "Kualitas UI sangat konsisten.", "evidence": propTaskID,
+	})
+	if rRen.StatusCode != http.StatusOK || !strings.Contains(string(bRen), `"renew"`) {
+		t.Fatalf("save renewal follow-up failed: %d %s", rRen.StatusCode, string(bRen))
+	}
+	rDev, bDev := env.do("PUT", "/api/v1/hr/follow-ups/development", hrTok, nil, map[string]any{
+		"key": `["individual","bima","2026-10"]`, "goal": "Arsitektur event-driven", "action": "Pairing Go SSE broker", "reviewDate": "2026-11-15",
+	})
+	if rDev.StatusCode != http.StatusOK || !strings.Contains(string(bDev), `"Arsitektur event-driven"`) {
+		t.Fatalf("save development follow-up failed: %d %s", rDev.StatusCode, string(bDev))
+	}
+
+	// 6. Bugfixes: weeklyLimit persistence without availableHours & user deactivation session revocation
+	rWLim, bWLim := env.do("PATCH", "/api/v1/members/bima", hrTok, nil, map[string]any{"weeklyLimit": 32})
+	if rWLim.StatusCode != http.StatusOK || !strings.Contains(string(bWLim), `"weeklyLimit":32`) {
+		t.Fatalf("expected weeklyLimit=32 persisted without availableHours: %d %s", rWLim.StatusCode, string(bWLim))
+	}
+
+	rInvNew, bInvNew := env.do("POST", "/api/v1/members", adminTok, nil, map[string]any{
+		"name": "Novi Test", "email": "novi@pantara.id", "role": "QA", "access": "anggota",
+	})
+	var invNew struct {
+		Member      struct{ ID string `json:"id"` } `json:"member"`
+		InviteToken string                          `json:"inviteToken"`
+	}
+	_ = json.Unmarshal(bInvNew, &invNew)
+	if rInvNew.StatusCode != http.StatusCreated {
+		t.Fatalf("create member novi failed: %d", rInvNew.StatusCode)
+	}
+	rAccNovi, bAccNovi := env.do("POST", "/api/v1/auth/accept-invite", "", nil, map[string]any{
+		"token": invNew.InviteToken, "name": "Novi Putri", "password": "PasswordKuat123!",
+	})
+	if rAccNovi.StatusCode != http.StatusOK {
+		t.Fatalf("accept invite novi failed: %d %s", rAccNovi.StatusCode, string(bAccNovi))
+	}
+	var accNovi struct{ AccessToken string `json:"accessToken"` }
+	_ = json.Unmarshal(bAccNovi, &accNovi)
+	_, _ = env.do("PATCH", "/api/v1/members/"+invNew.Member.ID, hrTok, nil, map[string]any{"isActive": false})
+	if rMeAfterDeact, _ := env.do("GET", "/api/v1/auth/me", accNovi.AccessToken, nil, nil); rMeAfterDeact.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after HR deactivated member via PATCH /members/:id, got %d", rMeAfterDeact.StatusCode)
+	}
+
+	// 7. NotifyPrefs suppresses reminder alerts & SSE stream received events
+	_, _ = env.do("PATCH", "/api/v1/account/notifications", mgrTok, nil, map[string]any{
+		"assigned": true, "rejected": true, "reminder": false,
+	})
+	_, bPrefNotifs := env.do("GET", "/api/v1/notifications", mgrTok, nil, nil)
+	if strings.Contains(string(bPrefNotifs), `"avail-`) {
+		t.Fatalf("expected reminder=false to suppress avail-* reminder alerts: %s", string(bPrefNotifs))
+	}
+
+	// Verify live SSE stream received initial snapshot and pushed mutation events
+	sseDone := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		var sb strings.Builder
+		for {
+			n, err := sseResp.Body.Read(buf)
+			if n > 0 {
+				sb.Write(buf[:n])
+				if strings.Contains(sb.String(), "event: notification") || strings.Contains(sb.String(), "event: task_updated") {
+					sseDone <- sb.String()
+					return
+				}
+			}
+			if err != nil {
+				sseDone <- sb.String()
+				return
+			}
+		}
+	}()
+	select {
+	case out := <-sseDone:
+		if !strings.Contains(out, "event: ready") || (!strings.Contains(out, "event: notification") && !strings.Contains(out, "event: task_updated")) {
+			t.Fatalf("expected SSE ready and live event push, got: %s", out)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for live SSE event push")
+	}
+}

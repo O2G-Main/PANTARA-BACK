@@ -79,11 +79,11 @@ func HoursUntil(m member.Member, dueDate, today string) float64 {
 	return (*m.AvailableHours / WorkdaysPerWeek) * openDays
 }
 
-// CommittedUntil sums remaining hours on active tasks assigned to memberId due on or before dueDate.
+// CommittedUntil sums remaining hours on active non-proposal tasks assigned to memberId due on or before dueDate.
 func CommittedUntil(memberID, dueDate string, tasks []task.Task, excludeTaskID string) float64 {
 	var total float64
 	for _, t := range tasks {
-		if !t.Status.IsActive() || t.ID == excludeTaskID || t.DueDate > dueDate {
+		if !t.Status.IsActive() || t.Proposal || t.ID == excludeTaskID || t.DueDate > dueDate {
 			continue
 		}
 		var mine, totalAssigned float64
@@ -167,7 +167,7 @@ func ReplanRisks(tasks []task.Task, members []member.Member, today string) []Rep
 	}
 	var risks []ReplanRisk
 	for _, t := range tasks {
-		if !t.Status.IsActive() || t.DueDate < today {
+		if !t.Status.IsActive() || t.Proposal || t.DueDate < today {
 			continue
 		}
 		for _, a := range t.Assignments {
@@ -335,7 +335,13 @@ func AutomaticPerformance(tasks []task.Task, memberID, period string) (onTime, q
 			continue
 		}
 		if strings.TrimSpace(t.CompletedAt) == "" {
-			missingDates = true
+			dueMonth := t.DueDate
+			if len(dueMonth) >= 7 {
+				dueMonth = dueMonth[:7]
+			}
+			if dueMonth == period {
+				missingDates = true
+			}
 			continue
 		}
 		if strings.HasPrefix(t.CompletedAt, period) {
@@ -431,7 +437,7 @@ func WeeklyLoad(m member.Member, tasks []task.Task, today string, weeks int) []W
 	}
 
 	for _, t := range tasks {
-		if !t.Status.IsActive() {
+		if !t.Status.IsActive() || t.Proposal {
 			continue
 		}
 		var mine, total float64

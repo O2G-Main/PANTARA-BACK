@@ -54,19 +54,20 @@ func (h *taskHandlers) update(w http.ResponseWriter, r *http.Request) {
 	claims := mustClaims(r.Context())
 	id := chi.URLParam(r, "id")
 	var body struct {
-		ProjectID   *string        `json:"projectId"`
-		Title       *string        `json:"title"`
-		Description *string        `json:"description"`
-		DueDate     *string        `json:"dueDate"`
-		DueTime     *string        `json:"dueTime"`
-		Priority    *task.Priority `json:"priority"`
-		Status      *task.Status   `json:"status"`
+		ProjectID    *string        `json:"projectId"`
+		DepartmentID *string        `json:"departmentId"`
+		Title        *string        `json:"title"`
+		Description  *string        `json:"description"`
+		DueDate      *string        `json:"dueDate"`
+		DueTime      *string        `json:"dueTime"`
+		Priority     *task.Priority `json:"priority"`
+		Status       *task.Status   `json:"status"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, r, err)
 		return
 	}
-	t, err := h.uc.UpdateTaskMetadata(r.Context(), claims, id, body.ProjectID, body.Title, body.Description, body.DueDate, body.DueTime, body.Priority, body.Status)
+	t, err := h.uc.UpdateTaskMetadata(r.Context(), claims, id, body.ProjectID, body.DepartmentID, body.Title, body.Description, body.DueDate, body.DueTime, body.Priority, body.Status)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -222,6 +223,45 @@ func (h *taskHandlers) updateStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeOK(w, map[string]any{"task": t})
+}
+
+func (h *taskHandlers) workflow(w http.ResponseWriter, r *http.Request) {
+	claims := mustClaims(r.Context())
+	id := chi.URLParam(r, "id")
+	var body struct {
+		Stage       task.WorkStage `json:"stage"`
+		Reason      string         `json:"reason"`
+		ActualHours *float64       `json:"actualHours"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	t, err := h.uc.TransitionWorkflow(r.Context(), claims, id, body.Stage, body.Reason, body.ActualHours)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, map[string]any{"task": t})
+}
+
+func (h *taskHandlers) addComment(w http.ResponseWriter, r *http.Request) {
+	claims := mustClaims(r.Context())
+	id := chi.URLParam(r, "id")
+	var body struct {
+		Text     string   `json:"text"`
+		Mentions []string `json:"mentions"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	t, c, err := h.uc.AddComment(r.Context(), claims, id, body.Text, body.Mentions)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeCreated(w, map[string]any{"task": t, "comment": c})
 }
 
 func (h *taskHandlers) decideExtraTime(w http.ResponseWriter, r *http.Request) {

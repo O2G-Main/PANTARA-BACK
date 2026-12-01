@@ -83,6 +83,7 @@ type AuthRepository interface {
 	GetRefreshSessionByHash(ctx context.Context, tokenHash string) (auth.RefreshSession, error)
 	RevokeRefreshSession(ctx context.Context, id string) error
 	RevokeAllRefreshSessions(ctx context.Context, userID string) error
+	RevokePendingInvitationsByMember(ctx context.Context, orgID, memberID string) error
 	CreateInvitation(ctx context.Context, inv auth.InvitationToken) error
 	GetInvitationByHash(ctx context.Context, tokenHash string) (auth.InvitationToken, error)
 	ListPendingInvitations(ctx context.Context, orgID string) ([]auth.InvitationToken, error)
@@ -182,4 +183,31 @@ type HRRepository interface {
 	UpdateHRRequest(ctx context.Context, req workspace.HRRequest) error
 	ListPerformanceReviews(ctx context.Context, orgID, period, memberID string) ([]workspace.PerformanceReview, error)
 	CreatePerformanceReview(ctx context.Context, rev workspace.PerformanceReview) error
+	GetFollowUps(ctx context.Context, orgID string) (workspace.HRFollowUps, error)
+	SaveFollowUp(ctx context.Context, orgID, kind, itemKey string, payloadJSON []byte, updatedBy string, at time.Time) error
+}
+
+// HubRepository persists collaboration hub departments, guests, and organization announcements.
+type HubRepository interface {
+	ListDepartments(ctx context.Context, orgID string) ([]workspace.Department, error)
+	GetDepartment(ctx context.Context, orgID, id string) (workspace.Department, error)
+	UpsertDepartment(ctx context.Context, d workspace.Department, at time.Time) error
+	RenameDepartmentByName(ctx context.Context, orgID, oldName, newName string, at time.Time) error
+	ListAnnouncements(ctx context.Context, orgID string) ([]workspace.Announcement, error)
+	GetAnnouncement(ctx context.Context, orgID, id string) (workspace.Announcement, error)
+	SaveAnnouncement(ctx context.Context, a workspace.Announcement, updatedAt time.Time) error
+	DeleteAnnouncement(ctx context.Context, orgID, id string) error
+}
+
+// Event describes a realtime workspace event pushed over SSE subscribers.
+type Event struct {
+	Type           string `json:"type"`
+	OrganizationID string `json:"organizationId"`
+	TaskID         string `json:"taskId,omitempty"`
+}
+
+// EventBus decouples domain state mutations from realtime SSE fan-out across replicas.
+type EventBus interface {
+	Publish(ctx context.Context, evt Event)
+	Subscribe(orgID string) (<-chan Event, func())
 }

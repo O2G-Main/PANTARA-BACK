@@ -44,6 +44,37 @@ func (s Status) IsActive() bool {
 	return s == StatusWaiting || s == StatusRunning
 }
 
+// WorkStage tracks Kanban workflow state on active assigned tasks.
+type WorkStage string
+
+const (
+	WorkStageTodo    WorkStage = "todo"
+	WorkStageDoing   WorkStage = "doing"
+	WorkStageBlocked WorkStage = "blocked"
+	WorkStageDone    WorkStage = "done"
+)
+
+func (w WorkStage) IsValid() bool {
+	return w == WorkStageTodo || w == WorkStageDoing || w == WorkStageBlocked || w == WorkStageDone
+}
+
+// Comment captures a discussion message and optional member @mentions on a task.
+type Comment struct {
+	ID       string   `json:"id"`
+	Author   string   `json:"author"`
+	Text     string   `json:"text"`
+	Mentions []string `json:"mentions"`
+	At       string   `json:"at"`
+}
+
+// ActivityEntry records a workflow stage or lifecycle transition inside task detail.
+type ActivityEntry struct {
+	ID    string `json:"id"`
+	Actor string `json:"actor"`
+	Text  string `json:"text"`
+	At    string `json:"at"`
+}
+
 // EffortSize represents T-shirt effort tiers: S <= 4h, M 4-8h, L 8-16h, XL > 16h.
 type EffortSize string
 
@@ -125,12 +156,15 @@ type Task struct {
 	OrganizationID string            `json:"organizationId,omitempty"`
 	ProjectID      string            `json:"projectId"`
 	PeriodID       string            `json:"periodId,omitempty"`
+	DepartmentID   string            `json:"departmentId,omitempty"`
 	Title          string            `json:"title"`
 	Description    string            `json:"description"`
 	DueDate        string            `json:"dueDate"`
 	DueTime        string            `json:"dueTime,omitempty"`
 	Priority       Priority          `json:"priority"`
 	Status         Status            `json:"status"`
+	WorkStage      WorkStage         `json:"workStage,omitempty"`
+	Proposal       bool              `json:"proposal,omitempty"`
 	Assignments    []Assignment      `json:"assignments"`
 	RemainingHours float64           `json:"remainingHours"`
 	CreatedAt      string            `json:"createdAt"`
@@ -144,10 +178,46 @@ type Task struct {
 	ExternalSource string            `json:"externalSource,omitempty"`
 	ExtraTime      *ExtraTimeRequest `json:"extraTime,omitempty"`
 	ResultNote     string            `json:"resultNote,omitempty"`
+	Comments       []Comment         `json:"comments,omitempty"`
+	Activity       []ActivityEntry   `json:"activity,omitempty"`
 	FlowStartedAt  *time.Time        `json:"flowStartedAt,omitempty"`
 	IsArchived     bool              `json:"isArchived,omitempty"`
 	CreatedBy      string            `json:"createdBy,omitempty"`
 	UpdatedAt      time.Time         `json:"updatedAt,omitempty"`
+}
+
+// EffectiveWorkStage mirrors frontend workflow stage derivation.
+func (t Task) EffectiveWorkStage() WorkStage {
+	if t.Status == StatusDone {
+		return WorkStageDone
+	}
+	if t.WorkStage.IsValid() {
+		return t.WorkStage
+	}
+	if t.Status == StatusRunning {
+		return WorkStageDoing
+	}
+	return WorkStageTodo
+}
+
+// CanMemberRead reports whether memberID is assigned or mentioned on this task.
+func (t Task) CanMemberRead(memberID string) bool {
+	if memberID == "" {
+		return false
+	}
+	for _, a := range t.Assignments {
+		if a.MemberID == memberID {
+			return true
+		}
+	}
+	for _, c := range t.Comments {
+		for _, m := range c.Mentions {
+			if m == memberID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // EffortOrRemaining returns DNA effort hours when set, otherwise remaining hours.

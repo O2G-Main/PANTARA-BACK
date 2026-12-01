@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -28,10 +29,14 @@ type BootstrapState struct {
 	Competencies       []member.Competency           `json:"competencies"`
 	Members            []member.Member               `json:"members"`
 	Divisions          []string                      `json:"divisions,omitempty"`
+	Departments        []workspace.Department        `json:"departments,omitempty"`
+	Announcements      []workspace.Announcement      `json:"announcements,omitempty"`
+	HubDirectory       []workspace.DirectoryEntry    `json:"hubDirectory,omitempty"`
 	Projects           []project.Project             `json:"projects"`
 	Tasks              []task.Task                   `json:"tasks"`
 	Decisions          []decision.Decision           `json:"decisions"`
 	HRRequests         []workspace.HRRequest         `json:"hrRequests,omitempty"`
+	HRFollowUps        *workspace.HRFollowUps        `json:"hrFollowUps,omitempty"`
 	PerformanceConfig  *workspace.PerformanceConfig  `json:"performanceConfig,omitempty"`
 	PerformanceReviews []workspace.PerformanceReview `json:"performanceReviews,omitempty"`
 	Today              string                        `json:"today"`
@@ -49,19 +54,22 @@ type BillingSummary struct {
 
 // WorkspaceUseCase handles org settings, periods, onboarding, recommendation presets, and billing.
 type WorkspaceUseCase struct {
-	tx      port.TxManager
-	ws      port.WorkspaceRepository
-	comps   port.CompetencyRepository
-	members port.MemberRepository
+	tx       port.TxManager
+	ws       port.WorkspaceRepository
+	comps    port.CompetencyRepository
+	members  port.MemberRepository
 	projects port.ProjectRepository
-	tasks   port.TaskRepository
-	decs    port.DecisionRepository
-	auth    port.AuthRepository
-	hr      port.HRRepository
-	tokens  port.TokenService
-	mailer  port.Mailer
-	clock   port.Clock
-	baseURL string
+	tasks    port.TaskRepository
+	decs     port.DecisionRepository
+	auth     port.AuthRepository
+	hr       port.HRRepository
+	hub      port.HubRepository
+	hubUC    *HubUseCase
+	bus      port.EventBus
+	tokens   port.TokenService
+	mailer   port.Mailer
+	clock    port.Clock
+	baseURL  string
 }
 
 func NewWorkspaceUseCase(
@@ -74,6 +82,9 @@ func NewWorkspaceUseCase(
 	decs port.DecisionRepository,
 	authRepo port.AuthRepository,
 	hr port.HRRepository,
+	hub port.HubRepository,
+	hubUC *HubUseCase,
+	bus port.EventBus,
 	tokens port.TokenService,
 	mailer port.Mailer,
 	clock port.Clock,
@@ -89,6 +100,9 @@ func NewWorkspaceUseCase(
 		decs:     decs,
 		auth:     authRepo,
 		hr:       hr,
+		hub:      hub,
+		hubUC:    hubUC,
+		bus:      bus,
 		tokens:   tokens,
 		mailer:   mailer,
 		clock:    clock,
@@ -96,8 +110,22 @@ func NewWorkspaceUseCase(
 	}
 }
 
-func orgNow(nowUTC string, org workspace.Organization) (string, string) {
-	return nowUTC, nowUTC[:10]
+func (uc *WorkspaceUseCase) publish(ctx context.Context, orgID, evtType string) {
+	if uc.bus != nil {
+		uc.bus.Publish(ctx, port.Event{OrganizationID: orgID, Type: evtType})
+	}
+}
+
+func resolveOrgLocation(tz string) *time.Location {
+	if tz != "" {
+		if loc, err := time.LoadLocation(tz); err == nil {
+			return loc
+		}
+	}
+	if loc, err := time.LoadLocation("Asia/Jakarta"); err == nil {
+		return loc
+	}
+	return time.FixedZone("WIB", 7*3600)
 }
 
 // Bootstrap loads the workspace snapshot for the active (or specified) period scoped to claims.OrganizationID.
@@ -145,8 +173,12 @@ func (uc *WorkspaceUseCase) Bootstrap(ctx context.Context, claims auth.Claims, p
 	}
 
 	var divisions []string
+	var departments []workspace.Department
+	var announcements []workspace.Announcement
+	var hubDirectory []workspace.DirectoryEntry
 	var hrSettings *workspace.HRSettings
 	var hrRequests []workspace.HRRequest
+	var hrFollowUps *workspace.HRFollowUps
 	var perfCfg *workspace.PerformanceConfig
 	var perfReviews []workspace.PerformanceReview
 
@@ -182,19 +214,68 @@ func (uc *WorkspaceUseCase) Bootstrap(ctx context.Context, claims auth.Claims, p
 				return BootstrapState{}, err
 			}
 			hrRequests = reqs
+
+			fu, err := uc.hr.GetFollowUps(ctx, claims.OrganizationID)
+			if err != nil {
+				return BootstrapState{}, err
+			}
+			hrFollowUps = &fu
 		}
 	}
 
-	// Anggota only sees their own email while still receiving capacity overview safely.
-	if claims.Role == auth.RoleMember {
-		for i := range members {
-			if members[i].ID != claims.MemberID {
-				members[i].Email = ""
+	if uc.hubUC != nil && uc.hub != nil {
+		depts, err := uc.hubUC.SyncDepartments(ctx, claims.OrganizationID)
+		if err != nil {
+			return BootstrapState{}, err
+		}
+		departments = depts
+		anns, err := uc.hub.ListAnnouncements(ctx, claims.OrganizationID)
+		if err != nil {
+			return BootstrapState{}, err
+		}
+		announcements = anns
+		if claims.Role.CanManage() || claims.Role.IsHR() {
+			hubDirectory, err = uc.hubUC.ListDirectory(ctx, claims.OrganizationID)
+			if err != nil {
+				return BootstrapState{}, err
 			}
 		}
 	}
 
-	nowStr := uc.clock.Now().UTC().Format("2006-01-02T15:04:05Z07:00")
+	// Enforce least-privilege scope for anggota: filter tasks/decisions to assigned or @mentioned tasks
+	// and strip other members' confidential HR/leave/email fields.
+	if claims.Role == auth.RoleMember {
+		allowedTasks := make([]task.Task, 0)
+		allowedTaskIDs := make(map[string]bool)
+		for _, t := range tasks {
+			if t.CanMemberRead(claims.MemberID) {
+				allowedTasks = append(allowedTasks, t)
+				allowedTaskIDs[t.ID] = true
+			}
+		}
+		tasks = allowedTasks
+
+		allowedDecs := make([]decision.Decision, 0)
+		for _, d := range decisions {
+			if allowedTaskIDs[d.TaskID] {
+				allowedDecs = append(allowedDecs, d)
+			}
+		}
+		decisions = allowedDecs
+
+		for i := range members {
+			if members[i].ID != claims.MemberID {
+				members[i].Email = ""
+				members[i].LeaveRequests = nil
+				members[i].WorkHoursOverride = nil
+				members[i].ReserveHoursOverride = nil
+			}
+		}
+	}
+
+	nowUTC := uc.clock.Now().UTC()
+	nowStr := nowUTC.Format("2006-01-02T15:04:05Z07:00")
+	todayStr := nowUTC.In(resolveOrgLocation(org.Timezone)).Format("2006-01-02")
 	return BootstrapState{
 		Organization:       org,
 		Period:             active,
@@ -204,14 +285,18 @@ func (uc *WorkspaceUseCase) Bootstrap(ctx context.Context, claims auth.Claims, p
 		Competencies:       comps,
 		Members:            members,
 		Divisions:          divisions,
+		Departments:        departments,
+		Announcements:      announcements,
+		HubDirectory:       hubDirectory,
 		Projects:           projects,
 		Tasks:              tasks,
 		Decisions:          decisions,
 		HRRequests:         hrRequests,
+		HRFollowUps:        hrFollowUps,
 		PerformanceConfig:  perfCfg,
 		PerformanceReviews: perfReviews,
 		Now:                nowStr,
-		Today:              nowStr[:10],
+		Today:              todayStr,
 	}, nil
 }
 
@@ -249,6 +334,7 @@ func (uc *WorkspaceUseCase) UpdateOrganization(ctx context.Context, orgID, name,
 	if err := uc.ws.UpdateOrganization(ctx, org); err != nil {
 		return workspace.Organization{}, err
 	}
+	uc.publish(ctx, orgID, "workspace_updated")
 	return org, nil
 }
 
@@ -410,6 +496,7 @@ func (uc *WorkspaceUseCase) CreatePeriod(ctx context.Context, orgID, label, star
 	if err := uc.ws.CreatePeriod(ctx, p, activate); err != nil {
 		return workspace.WorkPeriod{}, err
 	}
+	uc.publish(ctx, orgID, "period_updated")
 	return p, nil
 }
 
@@ -417,6 +504,7 @@ func (uc *WorkspaceUseCase) ActivatePeriod(ctx context.Context, orgID, periodID 
 	if err := uc.ws.ActivatePeriod(ctx, orgID, periodID); err != nil {
 		return workspace.WorkPeriod{}, err
 	}
+	uc.publish(ctx, orgID, "period_updated")
 	return uc.ws.GetPeriod(ctx, orgID, periodID)
 }
 
@@ -440,6 +528,7 @@ func (uc *WorkspaceUseCase) UpdateSettings(ctx context.Context, orgID string, s 
 	if err := uc.ws.SaveEngineSettings(ctx, orgID, s); err != nil {
 		return workspace.EngineSettings{}, err
 	}
+	uc.publish(ctx, orgID, "workspace_updated")
 	return s, nil
 }
 

@@ -1,6 +1,7 @@
 package member
 
 import (
+	"strings"
 	"time"
 
 	"github.com/Orang2-BU/pantara-back/internal/domain/auth"
@@ -145,4 +146,22 @@ type AvailabilitySnapshot struct {
 	AvailableHours *float64 `json:"availableHours"`
 	WeeklyLimit    float64  `json:"weeklyLimit"`
 	LeaveDates     []string `json:"leaveDates"`
+}
+
+// MakeInitials derives uppercase 1-2 rune initials from a member's full name.
+func MakeInitials(name string) string {
+	parts := strings.Fields(strings.TrimSpace(name))
+	if len(parts) == 0 {
+		return "NA"
+	}
+	if len(parts) == 1 {
+		r := []rune(parts[0])
+		if len(r) >= 2 {
+			return strings.ToUpper(string(r[:2]))
+		}
+		return strings.ToUpper(string(r))
+	}
+	first := []rune(parts[0])[0]
+	last := []rune(parts[len(parts)-1])[0]
+	return strings.ToUpper(string([]rune{first, last}))
 }

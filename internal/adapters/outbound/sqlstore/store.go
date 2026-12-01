@@ -146,8 +146,56 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, string(raw)); err != nil {
 			return fmt.Errorf("apply migration %s: %w", name, err)
 		}
+		if s.dialect == DialectSQLite && name == "001_init.sql" {
+			if err := s.ensureSQLiteColumns(ctx); err != nil {
+				return fmt.Errorf("upgrade sqlite columns: %w", err)
+			}
+		}
 		if _, err := s.db.ExecContext(ctx, s.q("INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING"), name); err != nil {
 			return fmt.Errorf("record migration %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) ensureSQLiteColumns(ctx context.Context) error {
+	required := map[string][]struct {
+		col string
+		ddl string
+	}{
+		"tasks": {
+			{col: "department_id", ddl: "TEXT NOT NULL DEFAULT ''"},
+			{col: "work_stage", ddl: "TEXT NOT NULL DEFAULT ''"},
+			{col: "proposal", ddl: "INTEGER NOT NULL DEFAULT 0"},
+			{col: "comments_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
+			{col: "activity_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
+		},
+		"decisions": {
+			{col: "offer", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		},
+	}
+	for table, cols := range required {
+		rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+		if err != nil {
+			return err
+		}
+		existing := make(map[string]struct{})
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull, pk int
+			var dflt any
+			if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil {
+				existing[name] = struct{}{}
+			}
+		}
+		_ = rows.Close()
+		for _, c := range cols {
+			if _, ok := existing[c.col]; !ok {
+				if _, err := s.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, c.col, c.ddl)); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

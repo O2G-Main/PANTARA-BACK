@@ -126,10 +126,25 @@ func (s *Store) ListUsersByOrg(ctx context.Context, orgID string) ([]auth.User, 
 }
 
 func (s *Store) UpdateUserProfile(ctx context.Context, userID, name, email string) error {
-	_, err := s.exec(ctx).ExecContext(ctx, s.q(`
-		UPDATE users SET name = $1, email = $2, updated_at = $3 WHERE id = $4
-	`), name, strings.ToLower(email), time.Now().UTC(), userID)
-	return err
+	now := time.Now().UTC()
+	lowerEmail := strings.ToLower(email)
+	return s.WithinTx(ctx, func(txCtx context.Context) error {
+		ex := s.exec(txCtx)
+		if _, err := ex.ExecContext(txCtx, s.q(`
+			UPDATE users SET name = $1, email = $2, updated_at = $3 WHERE id = $4
+		`), name, lowerEmail, now, userID); err != nil {
+			return err
+		}
+		var orgID, memberID string
+		if err := ex.QueryRowContext(txCtx, s.q(`SELECT organization_id, member_id FROM users WHERE id = $1`), userID).Scan(&orgID, &memberID); err == nil && memberID != "" {
+			if _, err := ex.ExecContext(txCtx, s.q(`
+				UPDATE members SET name = $1, initials = $2, email = $3, updated_at = $4 WHERE organization_id = $5 AND id = $6
+			`), name, member.MakeInitials(name), lowerEmail, now, orgID, memberID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) UpdateUserPassword(ctx context.Context, userID, passwordHash string, bumpSession bool) error {
@@ -219,6 +234,13 @@ func (s *Store) RevokeAllRefreshSessions(ctx context.Context, userID string) err
 	return err
 }
 
+func (s *Store) RevokePendingInvitationsByMember(ctx context.Context, orgID, memberID string) error {
+	_, err := s.exec(ctx).ExecContext(ctx, s.q(`
+		DELETE FROM invitation_tokens WHERE organization_id = $1 AND member_id = $2 AND accepted_at IS NULL
+	`), orgID, memberID)
+	return err
+}
+
 func (s *Store) CreateInvitation(ctx context.Context, inv auth.InvitationToken) error {
 	_, err := s.exec(ctx).ExecContext(ctx, s.q(`
 		INSERT INTO invitation_tokens (id, organization_id, organization_name, member_id, email, name, role_title, access_role, token_hash, invited_by_user_id, invited_by_name, expires_at, accepted_at, created_at)
@@ -292,9 +314,9 @@ func (s *Store) AcceptInvitation(ctx context.Context, invitationID string, u aut
 		return errs.Conflict("Email sudah memiliki akun aktif.")
 	}
 	_, err = ex.ExecContext(ctx, s.q(`
-		UPDATE members SET user_id = $1, name = $2, invite_pending = FALSE, updated_at = $3
-		WHERE organization_id = $4 AND id = $5
-	`), u.ID, u.Name, now, u.OrganizationID, memberID)
+		UPDATE members SET user_id = $1, name = $2, initials = $3, invite_pending = FALSE, updated_at = $4
+		WHERE organization_id = $5 AND id = $6
+	`), u.ID, u.Name, member.MakeInitials(u.Name), now, u.OrganizationID, memberID)
 	return err
 }
 

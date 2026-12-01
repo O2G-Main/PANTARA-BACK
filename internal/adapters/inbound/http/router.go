@@ -22,6 +22,8 @@ type RouterDeps struct {
 	SelfUC             *usecase.SelfUseCase
 	ReportNotifUC      *usecase.ReportAndNotifUseCase
 	HRUC               *usecase.HRUseCase
+	HubUC              *usecase.HubUseCase
+	EventBus           port.EventBus
 	Security           port.SecurityStore
 	HealthCheck        func(ctx context.Context) error
 	CORSAllowedOrigins []string
@@ -72,20 +74,21 @@ func NewRouter(deps RouterDeps) http.Handler {
 	ch := &catalogHandlers{uc: deps.CatalogUC, includeDevTokens: deps.IncludeDevTokens}
 	th := &taskHandlers{uc: deps.TaskUC}
 	sh := &selfHandlers{uc: deps.SelfUC}
-	nh := &analyticsHandlers{uc: deps.ReportNotifUC}
+	nh := &analyticsHandlers{uc: deps.ReportNotifUC, bus: deps.EventBus}
 	hh := &hrHandlers{uc: deps.HRUC}
+	hubh := &hubHandlers{uc: deps.HubUC}
 
 	r.Route("/api/v1", func(api chi.Router) {
-		// Public auth endpoints (tight brute-force rate limit on login/register/forgot-password)
+		// Public auth endpoints (tight brute-force rate limit on login/register/reset/invite)
 		api.Group(func(pub chi.Router) {
 			pub.With(authRateLimit(deps.Security, 30, time.Minute)).Post("/auth/register", ah.register)
 			pub.With(authRateLimit(deps.Security, 30, time.Minute)).Post("/auth/login", ah.login)
 			pub.With(authRateLimit(deps.Security, 20, time.Minute)).Post("/auth/forgot-password", ah.forgotPassword)
-			pub.Post("/auth/refresh", ah.refresh)
+			pub.With(authRateLimit(deps.Security, 60, time.Minute)).Post("/auth/refresh", ah.refresh)
 			pub.Post("/auth/logout", ah.logout)
-			pub.Post("/auth/reset-password", ah.resetPassword)
-			pub.Get("/auth/invitations/{token}", ah.inspectInvite)
-			pub.Post("/auth/accept-invite", ah.acceptInvite)
+			pub.With(authRateLimit(deps.Security, 20, time.Minute)).Post("/auth/reset-password", ah.resetPassword)
+			pub.With(authRateLimit(deps.Security, 60, time.Minute)).Get("/auth/invitations/{token}", ah.inspectInvite)
+			pub.With(authRateLimit(deps.Security, 30, time.Minute)).Post("/auth/accept-invite", ah.acceptInvite)
 		})
 
 		// Authenticated tenant-scoped routes
@@ -106,7 +109,10 @@ func NewRouter(deps RouterDeps) http.Handler {
 			authed.Get("/competencies", ch.listCompetencies)
 			authed.Get("/projects", ch.listProjects)
 			authed.Get("/projects/{id}", ch.getProject)
-			authed.Get("/tasks/{id}", th.get) // role=anggota restricted to own assigned tasks inside GetTask
+			authed.Get("/tasks/{id}", th.get) // role=anggota restricted to own assigned/@mentioned tasks inside GetTask
+			authed.Patch("/tasks/{id}/workflow", th.workflow)
+			authed.Post("/tasks/{id}/comments", th.addComment)
+			authed.Get("/hub", hubh.overview)
 			authed.Get("/notifications", nh.listNotifications)
 			authed.Post("/notifications/read-all", nh.markAllNotificationsRead)
 			authed.Post("/notifications/{id}/read", nh.markNotificationRead)
@@ -135,6 +141,10 @@ func NewRouter(deps RouterDeps) http.Handler {
 				mhr.Get("/tasks", th.list)
 				mhr.Get("/hr/performance-config", hh.getPerformanceConfig)
 				mhr.Get("/hr/performance-reviews", hh.listPerformanceReviews)
+				mhr.Post("/hub/announcements", hubh.createAnnouncement)
+				mhr.Patch("/hub/announcements/{id}", hubh.updateAnnouncement)
+				mhr.Delete("/hub/announcements/{id}", hubh.deleteAnnouncement)
+				mhr.Put("/hub/departments/{id}/guests", hubh.setDepartmentGuest)
 			})
 
 			// Manager + Admin routes
@@ -210,6 +220,10 @@ func NewRouter(deps RouterDeps) http.Handler {
 				hrOnly.Post("/hr/requests/{id}/handle", hh.handleRequest)
 				hrOnly.Get("/hr/leave-requests", hh.listLeaveRequests)
 				hrOnly.Post("/hr/leave-requests/{reqId}/decision", hh.decideLeave)
+				hrOnly.Get("/hr/follow-ups", hh.getFollowUps)
+				hrOnly.Put("/hr/follow-ups/contracts/{memberId}", hh.saveContractFollowUp)
+				hrOnly.Put("/hr/follow-ups/renewals", hh.saveRenewalFollowUp)
+				hrOnly.Put("/hr/follow-ups/development", hh.saveDevelopmentFollowUp)
 			})
 
 			// Admin-only routes (organization settings, onboarding, work periods, member access/active, billing)
