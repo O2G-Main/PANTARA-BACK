@@ -225,18 +225,26 @@ func TestRBACAndCrossTenantIsolation(t *testing.T) {
 		}
 	}
 
-	// 3. Manager cannot hit Admin-only workspace/billing/access, HR-only availability, or HR console endpoints
+	// 3. Manager cannot hit HR-only availability or HR console endpoints, while Admin & Manager share workspace/billing access
 	for _, ep := range []struct{ m, p string }{
-		{"PATCH", "/api/v1/workspace"},
-		{"GET", "/api/v1/workspace/billing"},
-		{"PATCH", "/api/v1/members/bima/access"},
 		{"PUT", "/api/v1/members/bima/availability"},
 		{"GET", "/api/v1/hr/settings"},
 		{"POST", "/api/v1/hr/divisions"},
+		{"GET", "/api/v1/hr/follow-ups"},
 	} {
 		rForb, _ := env.do(ep.m, ep.p, mgrTok, nil, map[string]any{})
 		if rForb.StatusCode != http.StatusForbidden {
 			t.Fatalf("manajer %s %s expected 403, got %d", ep.m, ep.p, rForb.StatusCode)
+		}
+	}
+	for _, ep := range []struct{ m, p string }{
+		{"GET", "/api/v1/workspace"},
+		{"GET", "/api/v1/workspace/billing"},
+		{"PATCH", "/api/v1/members/bima/access"},
+	} {
+		rMgrAdm, bMgrAdm := env.do(ep.m, ep.p, mgrTok, nil, map[string]any{})
+		if rMgrAdm.StatusCode != http.StatusOK {
+			t.Fatalf("manajer %s %s expected 200, got %d %s", ep.m, ep.p, rMgrAdm.StatusCode, string(bMgrAdm))
 		}
 	}
 

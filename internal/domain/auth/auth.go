@@ -23,8 +23,9 @@ func (r Role) CanManage() bool {
 }
 
 // CanAdminister reports whether the role can change org-wide settings, users, and billing.
+// Both admin and manajer map to the unified Manager role in the frontend.
 func (r Role) CanAdminister() bool {
-	return r == RoleAdmin
+	return r == RoleAdmin || r == RoleManager
 }
 
 // IsHR reports whether the role is the dedicated HR workspace role.
