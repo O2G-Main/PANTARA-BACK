@@ -64,7 +64,19 @@ func NewContainer(cfg config.Config, store *sqlstore.Store, clock port.Clock, lo
 		From: cfg.SMTPFrom,
 		Log:  log,
 	}
-	analyzer := ai.NewHybridTaskDNAnalyzer(cfg.AIProviderURL, cfg.AIAPIKey, cfg.AIModel, cfg.AITimeout, secStore)
+	analyzer := ai.NewTaskDNAnalyzer(ai.AnalyzerConfig{
+		ProviderURL:               cfg.AIProviderURL,
+		APIKey:                    cfg.AIAPIKey,
+		Model:                     cfg.AIModel,
+		Timeout:                   cfg.AITimeout,
+		TypesafeURL:               cfg.TypesafeAPIURL,
+		TypesafeAPIKey:            cfg.TypesafeAPIKey,
+		TypesafeModel:             cfg.TypesafeModel,
+		RelevanceThreshold:        cfg.JevRelevanceThreshold,
+		RelevanceReviewThreshold:  cfg.JevRelevanceReviewThreshold,
+		DependencyThreshold:       cfg.JevDependencyThreshold,
+		DependencyReviewThreshold: cfg.JevDependencyReviewThreshold,
+	}, secStore)
 
 	comps := sqlstore.CompetencyRepo{Store: store}
 	members := sqlstore.MemberRepo{Store: store}

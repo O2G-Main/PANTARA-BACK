@@ -693,9 +693,15 @@ func (uc *TaskUseCase) AnalyzeDNA(ctx context.Context, claims auth.Claims, taskI
 	}
 	catalog, _ := uc.comps.List(ctx, claims.OrganizationID, false)
 	existing, _ := uc.tasks.List(ctx, claims.OrganizationID, t.PeriodID, false)
+	openProjectTasks := make([]task.Task, 0, len(existing))
+	for _, pt := range existing {
+		if pt.ProjectID == t.ProjectID && pt.ID != t.ID && !pt.IsContainer && pt.Status != task.StatusDone {
+			openProjectTasks = append(openProjectTasks, pt)
+		}
+	}
 	snapshot := buildDNASourceSnapshot(t.Title, t.Description, t.ProjectID, catalog)
 
-	dna, err := uc.ai.Analyze(ctx, t.Title, t.Description, t.Priority, catalog, existing)
+	dna, err := uc.ai.Analyze(ctx, t.Title, t.Description, t.Priority, catalog, openProjectTasks)
 	if err != nil {
 		return task.ApiTaskDNA{}, err
 	}

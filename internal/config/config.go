@@ -2,6 +2,7 @@ package config
 
 import (
 	"bufio"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -27,10 +28,17 @@ type Config struct {
 	CookieSecureAuto bool
 	CookieDomain     string
 
-	AIProviderURL string
-	AIAPIKey      string
-	AIModel       string
-	AITimeout     time.Duration
+	AIProviderURL                string
+	AIAPIKey                     string
+	AIModel                      string
+	AITimeout                    time.Duration
+	TypesafeAPIURL               string
+	TypesafeAPIKey               string
+	TypesafeModel                string
+	JevRelevanceThreshold        float64
+	JevRelevanceReviewThreshold  float64
+	JevDependencyThreshold       float64
+	JevDependencyReviewThreshold float64
 
 	SMTPHost   string
 	SMTPPort   int
@@ -54,6 +62,38 @@ func Load() Config {
 	}
 
 	cookieMode := strings.ToLower(envOr("COOKIE_SECURE", "false"))
+	aiProviderURL := strings.TrimSpace(os.Getenv("AI_PROVIDER_URL"))
+	aiAPIKey := strings.TrimSpace(os.Getenv("AI_API_KEY"))
+	aiModel := envOr("AI_MODEL", "gpt-4o-mini")
+
+	typesafeKey := strings.TrimSpace(os.Getenv("TYPESAFE_API_KEY"))
+	isTypesafeURL := strings.Contains(strings.ToLower(aiProviderURL), "typesafe.ai")
+	if typesafeKey == "" && aiAPIKey != "" && (isTypesafeURL || strings.HasPrefix(strings.ToLower(aiModel), "jev")) {
+		typesafeKey = aiAPIKey
+	}
+	typesafeURL := strings.TrimSpace(os.Getenv("TYPESAFE_API_URL"))
+	if typesafeURL == "" {
+		if isTypesafeURL {
+			trimmed := strings.TrimRight(aiProviderURL, "/")
+			if strings.HasSuffix(strings.ToLower(trimmed), "/v1/systemone") {
+				typesafeURL = trimmed
+			} else if strings.HasSuffix(strings.ToLower(trimmed), "/v1") {
+				typesafeURL = trimmed + "/systemone"
+			} else {
+				typesafeURL = trimmed + "/v1/systemone"
+			}
+		} else {
+			typesafeURL = "https://api.typesafe.ai/v1/systemone"
+		}
+	}
+	typesafeModel := strings.TrimSpace(os.Getenv("TYPESAFE_MODEL"))
+	if typesafeModel == "" {
+		if strings.HasPrefix(strings.ToLower(aiModel), "jev") {
+			typesafeModel = aiModel
+		} else {
+			typesafeModel = "jev-latest"
+		}
+	}
 
 	return Config{
 		AppEnv:             envOr("APP_ENV", "development"),
@@ -71,10 +111,17 @@ func Load() Config {
 		CookieSecureAuto: cookieMode == "auto",
 		CookieDomain:     strings.TrimSpace(os.Getenv("COOKIE_DOMAIN")),
 
-		AIProviderURL: strings.TrimSpace(os.Getenv("AI_PROVIDER_URL")),
-		AIAPIKey:      strings.TrimSpace(os.Getenv("AI_API_KEY")),
-		AIModel:       envOr("AI_MODEL", "gpt-4o-mini"),
-		AITimeout:     time.Duration(envInt("AI_TIMEOUT_SECONDS", 15)) * time.Second,
+		AIProviderURL:                aiProviderURL,
+		AIAPIKey:                     aiAPIKey,
+		AIModel:                      aiModel,
+		AITimeout:                    time.Duration(envInt("AI_TIMEOUT_SECONDS", 15)) * time.Second,
+		TypesafeAPIURL:               typesafeURL,
+		TypesafeAPIKey:               typesafeKey,
+		TypesafeModel:                typesafeModel,
+		JevRelevanceThreshold:        envFloat("JEV_RELEVANCE_THRESHOLD", 0.8),
+		JevRelevanceReviewThreshold:  envFloat("JEV_RELEVANCE_REVIEW_THRESHOLD", 0.6),
+		JevDependencyThreshold:       envFloat("JEV_DEPENDENCY_THRESHOLD", 0.8),
+		JevDependencyReviewThreshold: envFloat("JEV_DEPENDENCY_REVIEW_THRESHOLD", 0.5),
 
 		SMTPHost:   strings.TrimSpace(os.Getenv("SMTP_HOST")),
 		SMTPPort:   envInt("SMTP_PORT", 587),
@@ -146,4 +193,16 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+func envFloat(key string, fallback float64) float64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 1 {
+		return fallback
+	}
+	return f
 }
