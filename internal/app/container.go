@@ -32,6 +32,8 @@ type Container struct {
 	ReportNotifUC *usecase.ReportAndNotifUseCase
 	HRUC          *usecase.HRUseCase
 	HubUC         *usecase.HubUseCase
+	CanvasUC      *usecase.CanvasUseCase
+	ResolutionUC  *usecase.ResolutionUseCase
 	Handler       http.Handler
 	Clock         port.Clock
 	Hasher        port.PasswordHasher
@@ -72,15 +74,18 @@ func NewContainer(cfg config.Config, store *sqlstore.Store, clock port.Clock, lo
 	notifs := sqlstore.NotificationRepo{Store: store}
 	hr := sqlstore.HRRepo{Store: store}
 	hub := sqlstore.HubRepo{Store: store}
+	resolutions := sqlstore.ResolutionRepo{Store: store}
 
 	authUC := usecase.NewAuthUseCase(store, store, store, secStore, hasher, tokens, mlr, clock, cfg.AppBaseURL)
 	hubUC := usecase.NewHubUseCase(store, store, members, hr, hub, store, notifs, eventBus, clock)
-	wsUC := usecase.NewWorkspaceUseCase(store, store, comps, members, projects, tasks, decs, store, hr, hub, hubUC, eventBus, tokens, mlr, clock, cfg.AppBaseURL)
+	wsUC := usecase.NewWorkspaceUseCase(store, store, comps, members, projects, tasks, decs, store, hr, hub, resolutions, hubUC, eventBus, tokens, mlr, clock, cfg.AppBaseURL)
 	catUC := usecase.NewCatalogUseCase(store, store, comps, members, projects, tasks, store, notifs, hr, tokens, mlr, secStore, eventBus, clock, cfg.AppBaseURL)
-	taskUC := usecase.NewTaskUseCase(store, store, comps, members, projects, tasks, decs, store, notifs, analyzer, eventBus, clock)
+	taskUC := usecase.NewTaskUseCase(store, store, comps, members, projects, tasks, decs, store, notifs, hr, analyzer, eventBus, clock)
 	selfUC := usecase.NewSelfUseCase(store, store, members, tasks, store, notifs, hr, eventBus, clock)
 	repUC := usecase.NewReportAndNotifUseCase(store, comps, members, projects, tasks, decs, store, notifs, hr, eventBus, clock)
 	hrUC := usecase.NewHRUseCase(store, store, members, tasks, store, notifs, hr, hub, eventBus, clock)
+	canvasUC := usecase.NewCanvasUseCase(projects, tasks, hr, eventBus, clock)
+	resUC := usecase.NewResolutionUseCase(store, store, comps, members, tasks, decs, hr, resolutions, store, notifs, eventBus, clock)
 
 	handler := httpadapter.NewRouter(httpadapter.RouterDeps{
 		AuthUC:             authUC,
@@ -91,6 +96,8 @@ func NewContainer(cfg config.Config, store *sqlstore.Store, clock port.Clock, lo
 		ReportNotifUC:      repUC,
 		HRUC:               hrUC,
 		HubUC:              hubUC,
+		CanvasUC:           canvasUC,
+		ResolutionUC:       resUC,
 		EventBus:           eventBus,
 		Security:           secStore,
 		HealthCheck:        store.Ping,
@@ -114,6 +121,8 @@ func NewContainer(cfg config.Config, store *sqlstore.Store, clock port.Clock, lo
 		ReportNotifUC: repUC,
 		HRUC:          hrUC,
 		HubUC:         hubUC,
+		CanvasUC:      canvasUC,
+		ResolutionUC:  resUC,
 		Handler:       handler,
 		Clock:         clock,
 		Hasher:        hasher,

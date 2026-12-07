@@ -120,13 +120,152 @@ func (r HRRepo) RenameDivision(ctx context.Context, orgID, oldName, newName stri
 		`), orgID, newName, now); err != nil {
 			return err
 		}
-		if _, err := ex.ExecContext(txCtx, r.q(`
-			UPDATE members SET division = $1, updated_at = $2
-			WHERE organization_id = $3 AND LOWER(TRIM(division)) = LOWER(TRIM($4))
-		`), newName, now, orgID, oldName); err != nil {
-			return err
+		for _, stmt := range []string{
+			`UPDATE members SET division = $1, updated_at = $2 WHERE organization_id = $3 AND LOWER(TRIM(division)) = LOWER(TRIM($4))`,
+			`UPDATE division_managers SET division = $1, updated_at = $2 WHERE organization_id = $3 AND LOWER(TRIM(division)) = LOWER(TRIM($4))`,
+			`UPDATE organization_teams SET division = $1, updated_at = $2 WHERE organization_id = $3 AND LOWER(TRIM(division)) = LOWER(TRIM($4))`,
+			`UPDATE projects SET division = $1, updated_at = $2 WHERE organization_id = $3 AND LOWER(TRIM(division)) = LOWER(TRIM($4))`,
+			`UPDATE tasks SET division = $1, updated_at = $2 WHERE organization_id = $3 AND LOWER(TRIM(division)) = LOWER(TRIM($4))`,
+			`UPDATE departments SET name = $1, updated_at = $2 WHERE organization_id = $3 AND LOWER(TRIM(name)) = LOWER(TRIM($4))`,
+		} {
+			if _, err := ex.ExecContext(txCtx, r.q(stmt), newName, now, orgID, oldName); err != nil {
+				return err
+			}
 		}
 		return nil
+	})
+}
+
+func (r HRRepo) ListDivisionManagers(ctx context.Context, orgID string) ([]workspace.TeamManagement, error) {
+	rows, err := r.exec(ctx).QueryContext(ctx, r.q(`
+		SELECT division, manager_email FROM division_managers
+		WHERE organization_id = $1 ORDER BY division ASC
+	`), orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]workspace.TeamManagement, 0)
+	for rows.Next() {
+		var tm workspace.TeamManagement
+		if err := rows.Scan(&tm.Division, &tm.ManagerEmail); err != nil {
+			return nil, err
+		}
+		out = append(out, tm)
+	}
+	return out, rows.Err()
+}
+
+func (r HRRepo) GetManagedDivision(ctx context.Context, orgID, managerEmail string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(managerEmail))
+	if norm == "" {
+		return "", nil
+	}
+	rows, err := r.exec(ctx).QueryContext(ctx, r.q(`
+		SELECT DISTINCT TRIM(division) FROM division_managers
+		WHERE organization_id = $1 AND LOWER(TRIM(manager_email)) = $2 AND TRIM(division) <> ''
+	`), orgID, norm)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var divs []string
+	for rows.Next() {
+		var div string
+		if err := rows.Scan(&div); err != nil {
+			return "", err
+		}
+		divs = append(divs, div)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if len(divs) == 1 {
+		return divs[0], nil
+	}
+	return "", nil
+}
+
+func (r HRRepo) SaveDivisionManager(ctx context.Context, orgID, division, managerEmail string, at time.Time) error {
+	return r.WithinTx(ctx, func(txCtx context.Context) error {
+		ex := r.exec(txCtx)
+		if _, err := ex.ExecContext(txCtx, r.q(`
+			INSERT INTO organization_divisions (organization_id, name, created_at)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (organization_id, name) DO NOTHING
+		`), orgID, division, at); err != nil {
+			return err
+		}
+		if strings.TrimSpace(managerEmail) == "" {
+			_, err := ex.ExecContext(txCtx, r.q(`
+				DELETE FROM division_managers WHERE organization_id = $1 AND division = $2
+			`), orgID, division)
+			return err
+		}
+		_, err := ex.ExecContext(txCtx, r.q(`
+			INSERT INTO division_managers (organization_id, division, manager_email, updated_at)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (organization_id, division) DO UPDATE SET
+				manager_email = EXCLUDED.manager_email,
+				updated_at = EXCLUDED.updated_at
+		`), orgID, division, strings.ToLower(strings.TrimSpace(managerEmail)), at)
+		return err
+	})
+}
+
+func (r HRRepo) ListTeams(ctx context.Context, orgID string) ([]workspace.OrganizationTeam, error) {
+	rows, err := r.exec(ctx).QueryContext(ctx, r.q(`
+		SELECT division, name FROM organization_teams
+		WHERE organization_id = $1
+		UNION
+		SELECT DISTINCT TRIM(division) AS division, TRIM(team) AS name FROM members
+		WHERE organization_id = $2 AND TRIM(division) <> '' AND TRIM(team) <> ''
+		ORDER BY division ASC, name ASC
+	`), orgID, orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]workspace.OrganizationTeam, 0)
+	for rows.Next() {
+		var t workspace.OrganizationTeam
+		if err := rows.Scan(&t.Division, &t.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (r HRRepo) SaveTeam(ctx context.Context, orgID, division, name, previous string, at time.Time) error {
+	return r.WithinTx(ctx, func(txCtx context.Context) error {
+		ex := r.exec(txCtx)
+		if _, err := ex.ExecContext(txCtx, r.q(`
+			INSERT INTO organization_divisions (organization_id, name, created_at)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (organization_id, name) DO NOTHING
+		`), orgID, division, at); err != nil {
+			return err
+		}
+		if previous != "" && previous != name {
+			if _, err := ex.ExecContext(txCtx, r.q(`
+				DELETE FROM organization_teams WHERE organization_id = $1 AND division = $2 AND name = $3
+			`), orgID, division, previous); err != nil {
+				return err
+			}
+			if _, err := ex.ExecContext(txCtx, r.q(`
+				UPDATE members SET team = $1, updated_at = $2
+				WHERE organization_id = $3 AND division = $4 AND team = $5
+			`), name, at, orgID, division, previous); err != nil {
+				return err
+			}
+		}
+		_, err := ex.ExecContext(txCtx, r.q(`
+			INSERT INTO organization_teams (organization_id, division, name, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (organization_id, division, name) DO UPDATE SET updated_at = EXCLUDED.updated_at
+		`), orgID, division, name, at, at)
+		return err
 	})
 }
 

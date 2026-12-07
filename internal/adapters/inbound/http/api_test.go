@@ -351,19 +351,22 @@ func TestFullWorkflowCRUDAndSelfService(t *testing.T) {
 		t.Fatalf("analyze DNA failed: %d %s", rDNA.StatusCode, string(bDNA))
 	}
 	var dnaResp struct {
-		Task struct {
-			DNA struct {
-				Requirements []any   `json:"requirements"`
-				Complexity   int     `json:"complexity"`
-				EffortHours  float64 `json:"effortHours"`
-				EffortSize   string  `json:"effortSize"`
-			} `json:"dna"`
-		} `json:"task"`
+		Version      int `json:"version"`
+		Requirements []struct {
+			CompetencyID string `json:"competencyId"`
+			Level        int    `json:"level"`
+		} `json:"requirements"`
+		Complexity   int    `json:"complexity"`
+		EffortSize   string `json:"effortSize"`
+		Dependencies []struct {
+			TaskID string `json:"taskId"`
+		} `json:"dependencies"`
 	}
 	_ = json.Unmarshal(bDNA, &dnaResp)
 
 	rConf, bConf := env.do("PUT", "/api/v1/tasks/"+taskID+"/confirm-dna", adminTok, nil, map[string]any{
-		"requirements": dnaResp.Task.DNA.Requirements,
+		"version":      dnaResp.Version,
+		"requirements": dnaResp.Requirements,
 		"complexity":   3,
 		"effortHours":  4,
 		"effortSize":   "S",
@@ -464,12 +467,30 @@ func TestConcurrency1000Users(t *testing.T) {
 		t.Fatalf("seed analyze DNA failed: %d %s", rDNA.StatusCode, string(bDNA))
 	}
 	var dnaParsed struct {
-		Task struct {
-			DNA json.RawMessage `json:"dna"`
-		} `json:"task"`
+		Version      int `json:"version"`
+		Requirements []struct {
+			CompetencyID string `json:"competencyId"`
+			Level        int    `json:"level"`
+		} `json:"requirements"`
+		Complexity   int    `json:"complexity"`
+		EffortSize   string `json:"effortSize"`
+		Dependencies []struct {
+			TaskID string `json:"taskId"`
+		} `json:"dependencies"`
 	}
 	_ = json.Unmarshal(bDNA, &dnaParsed)
-	rConf, bConf := env.do("PUT", "/api/v1/tasks/TGS-0142/confirm-dna", adminTok, nil, dnaParsed.Task.DNA)
+	if len(dnaParsed.Requirements) == 0 {
+		dnaParsed.Requirements = []struct {
+			CompetencyID string `json:"competencyId"`
+			Level        int    `json:"level"`
+		}{}
+	}
+	if len(dnaParsed.Dependencies) == 0 {
+		dnaParsed.Dependencies = []struct {
+			TaskID string `json:"taskId"`
+		}{}
+	}
+	rConf, bConf := env.do("PUT", "/api/v1/tasks/TGS-0142/confirm-dna", adminTok, nil, dnaParsed)
 	if rConf.StatusCode != http.StatusOK {
 		t.Fatalf("seed confirm DNA failed: %d %s", rConf.StatusCode, string(bConf))
 	}
@@ -766,8 +787,8 @@ func TestCorporateFirstAndHRWorkflows(t *testing.T) {
 		"email":          "dina@pantara.id",
 		"role":           "Backend Freelancer",
 		"employmentType": "freelancer",
-		"division":       "Engineering",
-		"team":           "Platform",
+		"division":       "Teknis",
+		"team":           "Backend",
 	})
 	if rInvFl.StatusCode != http.StatusCreated {
 		t.Fatalf("hr invite freelancer failed: %d %s", rInvFl.StatusCode, string(bInvFl))
@@ -894,21 +915,32 @@ func TestCorporateFirstAndHRWorkflows(t *testing.T) {
 		"description": "Optimasi indeks PostgreSQL dan query laporan harian klinik.",
 		"dueDate":     "2026-10-02",
 	})
-	var flTask struct{ Task struct{ ID string `json:"id"` } `json:"task"` }
+	var flTask struct {
+		Task struct {
+			ID string `json:"id"`
+		} `json:"task"`
+	}
 	_ = json.Unmarshal(bTFl, &flTask)
 	if rTFl.StatusCode != http.StatusCreated {
 		t.Fatalf("create freelancer task failed: %d", rTFl.StatusCode)
 	}
 	rConfFl, bConfFl := env.do("PUT", "/api/v1/tasks/"+flTask.Task.ID+"/confirm-dna", mgrTok, nil, map[string]any{
 		"requirements": []map[string]any{{"competencyId": "sql", "level": 1, "p": 1.0, "quote": "query postgres"}},
-		"complexity": 2, "effortHours": 4, "effortSize": "S", "dependencies": []any{},
+		"complexity":   2, "effortHours": 4, "effortSize": "S", "dependencies": []any{},
 	})
 	if rConfFl.StatusCode != http.StatusOK {
 		t.Fatalf("confirm freelancer DNA failed: %d %s", rConfFl.StatusCode, string(bConfFl))
 	}
+	// Cross-division assignment by Teknis manager is rejected with 403
+	if rCrossDiv, _ := env.do("POST", "/api/v1/tasks/"+flTask.Task.ID+"/assign", mgrTok, nil, map[string]any{
+		"assignments": []map[string]any{{"memberId": "hana", "hours": 4}},
+		"preset":      "seimbang",
+	}); rCrossDiv.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-division member assignment by manager, got %d", rCrossDiv.StatusCode)
+	}
 	rAsgFl, bAsgFl := env.do("POST", "/api/v1/tasks/"+flTask.Task.ID+"/assign", mgrTok, nil, map[string]any{
 		"assignments": []map[string]any{{"memberId": flInv.Member.ID, "hours": 4}},
-		"preset": "seimbang", "reasonCode": "lainnya", "note": "Penugasan langsung ke freelancer SQL.",
+		"preset":      "seimbang", "reasonCode": "lainnya", "note": "Penugasan langsung ke freelancer SQL.",
 	})
 	if rAsgFl.StatusCode != http.StatusOK {
 		t.Fatalf("assign freelancer task failed: %d %s", rAsgFl.StatusCode, string(bAsgFl))
@@ -1052,7 +1084,11 @@ func TestCorporateFirstAndHRWorkflows(t *testing.T) {
 	if rHRReqC.StatusCode != http.StatusCreated {
 		t.Fatalf("create HR request failed: %d %s", rHRReqC.StatusCode, string(bHRReqC))
 	}
-	var hrReqResp struct{ Request struct{ ID string `json:"id"` } `json:"request"` }
+	var hrReqResp struct {
+		Request struct {
+			ID string `json:"id"`
+		} `json:"request"`
+	}
 	_ = json.Unmarshal(bHRReqC, &hrReqResp)
 	_, _ = env.do("POST", "/api/v1/hr/requests/"+hrReqResp.Request.ID+"/read", hrTok, nil, nil)
 	rHRHnd, bHRHnd := env.do("POST", "/api/v1/hr/requests/"+hrReqResp.Request.ID+"/handle", hrTok, nil, nil)
@@ -1124,8 +1160,19 @@ func TestHubWorkflowFollowUpsAndNotifications(t *testing.T) {
 	}
 	defer sseResp.Body.Close()
 
-	// 2. Freelancer proposal semantics + Bootstrap RBAC isolation
-	rTProp, bTProp := env.do("POST", "/api/v1/tasks", mgrTok, nil, map[string]any{
+	// 2. Freelancer proposal semantics + Manager division isolation + Bootstrap RBAC isolation
+	if rCrossCreate, _ := env.do("POST", "/api/v1/tasks", mgrTok, nil, map[string]any{
+		"projectId":    "klinik",
+		"departmentId": "div-Operasional",
+		"title":        "Tawaran Modul Lintas Divisi",
+		"description":  "Manager Teknis tidak boleh membuat tugas di divisi lain.",
+		"dueDate":      time.Now().AddDate(0, 0, 5).Format("2006-01-02"),
+		"priority":     "normal",
+		"draft":        false,
+	}); rCrossCreate.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when Teknis manager creates div-Operasional task, got %d", rCrossCreate.StatusCode)
+	}
+	rTProp, bTProp := env.do("POST", "/api/v1/tasks", adminTok, nil, map[string]any{
 		"projectId":    "klinik",
 		"departmentId": "div-Operasional",
 		"title":        "Tawaran Modul Freelancer Hub",
@@ -1137,20 +1184,24 @@ func TestHubWorkflowFollowUpsAndNotifications(t *testing.T) {
 	if rTProp.StatusCode != http.StatusCreated {
 		t.Fatalf("create task with departmentId failed: %d %s", rTProp.StatusCode, string(bTProp))
 	}
-	var tPropResp struct{ Task struct{ ID string `json:"id"` } `json:"task"` }
+	var tPropResp struct {
+		Task struct {
+			ID string `json:"id"`
+		} `json:"task"`
+	}
 	_ = json.Unmarshal(bTProp, &tPropResp)
 	propTaskID := tPropResp.Task.ID
 
-	_, _ = env.do("PUT", "/api/v1/tasks/"+propTaskID+"/confirm-dna", mgrTok, nil, map[string]any{
+	_, _ = env.do("PUT", "/api/v1/tasks/"+propTaskID+"/confirm-dna", adminTok, nil, map[string]any{
 		"requirements": []map[string]any{{"competencyId": "react", "level": 1, "p": 1.0, "quote": "tampilan papan kerja"}},
-		"complexity": 2, "effortHours": 4, "effortSize": "S", "dependencies": []any{},
+		"complexity":   2, "effortHours": 4, "effortSize": "S", "dependencies": []any{},
 	})
-	rCand, bCand := env.do("GET", "/api/v1/tasks/"+propTaskID+"/candidates?preset=seimbang", mgrTok, nil, nil)
+	rCand, bCand := env.do("GET", "/api/v1/tasks/"+propTaskID+"/candidates?preset=seimbang", adminTok, nil, nil)
 	if rCand.StatusCode != http.StatusOK {
 		t.Fatalf("candidates lookup failed: %d %s", rCand.StatusCode, string(bCand))
 	}
 	readHanaBefore := func() float64 {
-		rSim, bSim := env.do("POST", "/api/v1/tasks/TGS-0142/simulate", mgrTok, nil, map[string]any{
+		rSim, bSim := env.do("POST", "/api/v1/tasks/TGS-0142/simulate", adminTok, nil, map[string]any{
 			"assignments": []map[string]any{{"memberId": "hana", "hours": 4}},
 		})
 		if rSim.StatusCode != http.StatusOK {
@@ -1159,8 +1210,10 @@ func TestHubWorkflowFollowUpsAndNotifications(t *testing.T) {
 		var simParsed struct {
 			Simulation struct {
 				Rows []struct {
-					Member struct{ ID string `json:"id"` } `json:"member"`
-					Before float64                        `json:"before"`
+					Member struct {
+						ID string `json:"id"`
+					} `json:"member"`
+					Before float64 `json:"before"`
 				} `json:"rows"`
 			} `json:"simulation"`
 		}
@@ -1175,7 +1228,7 @@ func TestHubWorkflowFollowUpsAndNotifications(t *testing.T) {
 	}
 	hanaBeforeAssign := readHanaBefore()
 
-	rAsgHana, bAsgHana := env.do("POST", "/api/v1/tasks/"+propTaskID+"/assign", mgrTok, nil, map[string]any{
+	rAsgHana, bAsgHana := env.do("POST", "/api/v1/tasks/"+propTaskID+"/assign", adminTok, nil, map[string]any{
 		"assignments": []map[string]any{{"memberId": "hana", "hours": 4}},
 		"preset":      "seimbang",
 		"reasonCode":  "lainnya",
@@ -1218,16 +1271,21 @@ func TestHubWorkflowFollowUpsAndNotifications(t *testing.T) {
 	if rBlk.StatusCode != http.StatusOK || !strings.Contains(string(bBlk), `"workStage":"blocked"`) {
 		t.Fatalf("expected blocked stage update: %d %s", rBlk.StatusCode, string(bBlk))
 	}
-	if _, bMgrNotifs := env.do("GET", "/api/v1/notifications", mgrTok, nil, nil); !strings.Contains(string(bMgrNotifs), "blocked-"+propTaskID) {
-		t.Fatalf("expected blocked-%s notification for manager, got %s", propTaskID, string(bMgrNotifs))
+	if _, bAdmNotifs := env.do("GET", "/api/v1/notifications", adminTok, nil, nil); !strings.Contains(string(bAdmNotifs), "blocked-"+propTaskID) {
+		t.Fatalf("expected blocked-%s notification for manager/admin, got %s", propTaskID, string(bAdmNotifs))
 	}
-	// Non-assignee Bima cannot mutate Hana's workflow
+	// Non-assignee Bima cannot mutate Hana's workflow; cross-division Teknis manager cannot comment on Operasional/Desain task
 	if rBimaForb, _ := env.do("PATCH", "/api/v1/tasks/"+propTaskID+"/workflow", bimaTok, nil, map[string]any{"stage": "doing"}); rBimaForb.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 on non-assignee workflow move, got %d", rBimaForb.StatusCode)
 	}
+	if rMgrCrossCmt, _ := env.do("POST", "/api/v1/tasks/"+propTaskID+"/comments", mgrTok, nil, map[string]any{
+		"text": "Cross div check", "mentions": []string{},
+	}); rMgrCrossCmt.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-division manager comment, got %d", rMgrCrossCmt.StatusCode)
+	}
 
 	// 3. Task Comments & @mention read access + Notification
-	rCmt, bCmt := env.do("POST", "/api/v1/tasks/"+propTaskID+"/comments", mgrTok, nil, map[string]any{
+	rCmt, bCmt := env.do("POST", "/api/v1/tasks/"+propTaskID+"/comments", adminTok, nil, map[string]any{
 		"text":     "Tolong cek endpoint webhook @Bima Pradana",
 		"mentions": []string{"bima"},
 	})
@@ -1243,7 +1301,7 @@ func TestHubWorkflowFollowUpsAndNotifications(t *testing.T) {
 	if rDoneWf.StatusCode != http.StatusOK || !strings.Contains(string(bDoneWf), `"status":"selesai"`) {
 		t.Fatalf("complete via workflow failed: %d %s", rDoneWf.StatusCode, string(bDoneWf))
 	}
-	if _, bMgrAfterDone := env.do("GET", "/api/v1/notifications", mgrTok, nil, nil); strings.Contains(string(bMgrAfterDone), "blocked-"+propTaskID) {
+	if _, bAdmAfterDone := env.do("GET", "/api/v1/notifications", adminTok, nil, nil); strings.Contains(string(bAdmAfterDone), "blocked-"+propTaskID) {
 		t.Fatalf("expected blocked-%s cleared after done", propTaskID)
 	}
 
@@ -1262,7 +1320,11 @@ func TestHubWorkflowFollowUpsAndNotifications(t *testing.T) {
 	if rAnn.StatusCode != http.StatusCreated {
 		t.Fatalf("create announcement failed: %d %s", rAnn.StatusCode, string(bAnn))
 	}
-	var annResp struct{ Announcement struct{ ID string `json:"id"` } `json:"announcement"` }
+	var annResp struct {
+		Announcement struct {
+			ID string `json:"id"`
+		} `json:"announcement"`
+	}
 	_ = json.Unmarshal(bAnn, &annResp)
 	// Non-author Bima cannot delete; Manager can withdraw HR announcement
 	if rDelBima, _ := env.do("DELETE", "/api/v1/hub/announcements/"+annResp.Announcement.ID, bimaTok, nil, nil); rDelBima.StatusCode != http.StatusForbidden {
@@ -1273,7 +1335,11 @@ func TestHubWorkflowFollowUpsAndNotifications(t *testing.T) {
 	}
 
 	// Add Hub guest on seeded division hub
-	var hubParsed struct{ Departments []struct{ ID string `json:"id"` } `json:"departments"` }
+	var hubParsed struct {
+		Departments []struct {
+			ID string `json:"id"`
+		} `json:"departments"`
+	}
 	_ = json.Unmarshal(bHub, &hubParsed)
 	if len(hubParsed.Departments) == 0 {
 		t.Fatalf("expected seeded departments in hub")
@@ -1318,8 +1384,10 @@ func TestHubWorkflowFollowUpsAndNotifications(t *testing.T) {
 		"name": "Novi Test", "email": "novi@pantara.id", "role": "QA", "access": "anggota",
 	})
 	var invNew struct {
-		Member      struct{ ID string `json:"id"` } `json:"member"`
-		InviteToken string                          `json:"inviteToken"`
+		Member struct {
+			ID string `json:"id"`
+		} `json:"member"`
+		InviteToken string `json:"inviteToken"`
 	}
 	_ = json.Unmarshal(bInvNew, &invNew)
 	if rInvNew.StatusCode != http.StatusCreated {
@@ -1331,7 +1399,9 @@ func TestHubWorkflowFollowUpsAndNotifications(t *testing.T) {
 	if rAccNovi.StatusCode != http.StatusOK {
 		t.Fatalf("accept invite novi failed: %d %s", rAccNovi.StatusCode, string(bAccNovi))
 	}
-	var accNovi struct{ AccessToken string `json:"accessToken"` }
+	var accNovi struct {
+		AccessToken string `json:"accessToken"`
+	}
 	_ = json.Unmarshal(bAccNovi, &accNovi)
 	_, _ = env.do("PATCH", "/api/v1/members/"+invNew.Member.ID, hrTok, nil, map[string]any{"isActive": false})
 	if rMeAfterDeact, _ := env.do("GET", "/api/v1/auth/me", accNovi.AccessToken, nil, nil); rMeAfterDeact.StatusCode != http.StatusUnauthorized {

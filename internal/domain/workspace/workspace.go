@@ -211,6 +211,28 @@ type HRFollowUps struct {
 	Development map[string]DevelopmentDraft `json:"development"`
 }
 
+// TeamManagement binds one organization division to at most one Manager email.
+type TeamManagement struct {
+	Division     string `json:"division"`
+	ManagerEmail string `json:"managerEmail"`
+}
+
+// OrganizationTeam represents a named sub-team inside an organization division.
+type OrganizationTeam struct {
+	Division string `json:"division"`
+	Name     string `json:"name"`
+}
+
+// CanvasDocument holds a project's persisted collaborative whiteboard elements and revision lock.
+type CanvasDocument struct {
+	SchemaVersion int              `json:"schemaVersion"`
+	ProjectID     string           `json:"projectId"`
+	Revision      int              `json:"revision"`
+	Elements      []map[string]any `json:"elements"`
+	UpdatedAt     string           `json:"updatedAt"`
+	UpdatedBy     string           `json:"updatedBy"`
+}
+
 // EmptyHRFollowUps initializes non-nil maps matching frontend emptyFollowUps.
 func EmptyHRFollowUps() HRFollowUps {
 	return HRFollowUps{

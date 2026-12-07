@@ -175,9 +175,25 @@ func (uc *CatalogUseCase) GetProject(ctx context.Context, orgID, id string) (pro
 	return uc.projects.Get(ctx, orgID, id)
 }
 
-func (uc *CatalogUseCase) CreateProject(ctx context.Context, orgID, name, client, dueDate string) (project.Project, error) {
+func (uc *CatalogUseCase) CreateProject(ctx context.Context, claims auth.Claims, name, client, dueDate, division, kind string) (project.Project, error) {
 	name = strings.TrimSpace(name)
 	client = strings.TrimSpace(client)
+	division = strings.TrimSpace(division)
+	kind = strings.TrimSpace(kind)
+	if kind != "" && kind != "project" && kind != "activity" && kind != "operations" {
+		return project.Project{}, errs.Validation("Jenis pekerjaan tidak valid.")
+	}
+	if div, enforced, err := resolveManagerDivisionScope(ctx, uc.hr, claims); err != nil {
+		return project.Project{}, err
+	} else if enforced {
+		if div == "" {
+			return project.Project{}, errs.Forbidden("HR belum menetapkan divisi Anda.")
+		}
+		if division != "" && !strings.EqualFold(division, div) {
+			return project.Project{}, errs.Forbidden("Pekerjaan harus berada dalam divisi Anda.")
+		}
+		division = div
+	}
 	if len(name) < 3 {
 		return project.Project{}, errs.Validation("Tulis nama proyek minimal 3 karakter.")
 	}
@@ -187,7 +203,7 @@ func (uc *CatalogUseCase) CreateProject(ctx context.Context, orgID, name, client
 	if dueDate == "" {
 		return project.Project{}, errs.Validation("Pilih tenggat proyek.")
 	}
-	existing, err := uc.projects.List(ctx, orgID, true)
+	existing, err := uc.projects.List(ctx, claims.OrganizationID, true)
 	if err != nil {
 		return project.Project{}, err
 	}
@@ -206,7 +222,9 @@ func (uc *CatalogUseCase) CreateProject(ctx context.Context, orgID, name, client
 	now := uc.clock.Now().UTC()
 	p := project.Project{
 		ID:             slug,
-		OrganizationID: orgID,
+		OrganizationID: claims.OrganizationID,
+		Division:       division,
+		Kind:           kind,
 		Name:           name,
 		Client:         client,
 		DueDate:        dueDate,
@@ -216,15 +234,57 @@ func (uc *CatalogUseCase) CreateProject(ctx context.Context, orgID, name, client
 	if err := uc.projects.Create(ctx, p); err != nil {
 		return project.Project{}, err
 	}
+	uc.publish(ctx, claims.OrganizationID, "workspace_updated")
 	return p, nil
 }
 
-func (uc *CatalogUseCase) UpdateProject(ctx context.Context, orgID, id, name, client, dueDate string) (project.Project, error) {
-	p, err := uc.projects.Get(ctx, orgID, id)
+func (uc *CatalogUseCase) managerCanTouchProject(ctx context.Context, claims auth.Claims, p project.Project) (string, bool, error) {
+	div, enforced, err := resolveManagerDivisionScope(ctx, uc.hr, claims)
+	if err != nil || !enforced {
+		return div, enforced, err
+	}
+	if div == "" {
+		return "", true, errs.Forbidden("HR belum menetapkan divisi Anda.")
+	}
+	if strings.EqualFold(strings.TrimSpace(p.Division), div) {
+		return div, true, nil
+	}
+	if p.Division == "" {
+		if period, pErr := uc.ws.GetActivePeriod(ctx, claims.OrganizationID); pErr == nil {
+			tasks, _ := uc.tasks.List(ctx, claims.OrganizationID, period.ID, false)
+			members, _ := uc.members.List(ctx, claims.OrganizationID, period.ID, true)
+			mByID := make(map[string]member.Member, len(members))
+			for _, m := range members {
+				mByID[m.ID] = m
+			}
+			for _, t := range tasks {
+				if t.ProjectID == p.ID && taskInManagerDivision(t, div, mByID, claims.Email) {
+					return div, true, nil
+				}
+			}
+		}
+	}
+	return "", true, errs.Forbidden("Pekerjaan harus berada dalam divisi Anda.")
+}
+
+func (uc *CatalogUseCase) UpdateProject(ctx context.Context, claims auth.Claims, id, name, client, dueDate, division, kind string) (project.Project, error) {
+	p, err := uc.projects.Get(ctx, claims.OrganizationID, id)
+	if err != nil {
+		return project.Project{}, err
+	}
+	div, enforced, err := uc.managerCanTouchProject(ctx, claims, p)
 	if err != nil {
 		return project.Project{}, err
 	}
 	name = strings.TrimSpace(name)
+	division = strings.TrimSpace(division)
+	kind = strings.TrimSpace(kind)
+	if kind != "" && kind != "project" && kind != "activity" && kind != "operations" {
+		return project.Project{}, errs.Validation("Jenis pekerjaan tidak valid.")
+	}
+	if enforced && division != "" && !strings.EqualFold(division, div) {
+		return project.Project{}, errs.Forbidden("Pekerjaan harus berada dalam divisi Anda.")
+	}
 	if len(name) < 3 {
 		return project.Project{}, errs.Validation("Tulis nama proyek minimal 3 karakter.")
 	}
@@ -235,27 +295,44 @@ func (uc *CatalogUseCase) UpdateProject(ctx context.Context, orgID, id, name, cl
 	if dueDate != "" {
 		p.DueDate = dueDate
 	}
+	if division != "" {
+		p.Division = division
+	} else if enforced && p.Division == "" {
+		p.Division = div
+	}
+	if kind != "" {
+		p.Kind = kind
+	}
 	p.UpdatedAt = uc.clock.Now().UTC()
 	if err := uc.projects.Update(ctx, p); err != nil {
 		return project.Project{}, err
 	}
+	uc.publish(ctx, claims.OrganizationID, "workspace_updated")
 	return p, nil
 }
 
-func (uc *CatalogUseCase) DeleteProject(ctx context.Context, orgID, id string) error {
-	if _, err := uc.projects.Get(ctx, orgID, id); err != nil {
+func (uc *CatalogUseCase) DeleteProject(ctx context.Context, claims auth.Claims, id string) error {
+	p, err := uc.projects.Get(ctx, claims.OrganizationID, id)
+	if err != nil {
 		return err
 	}
-	period, err := uc.ws.GetActivePeriod(ctx, orgID)
+	if _, _, err := uc.managerCanTouchProject(ctx, claims, p); err != nil {
+		return err
+	}
+	period, err := uc.ws.GetActivePeriod(ctx, claims.OrganizationID)
 	if err == nil {
-		tasks, _ := uc.tasks.List(ctx, orgID, period.ID, false)
+		tasks, _ := uc.tasks.List(ctx, claims.OrganizationID, period.ID, false)
 		for _, t := range tasks {
 			if t.ProjectID == id && t.Status != task.StatusDone {
 				return errs.Conflict("Proyek masih memiliki tugas aktif yang belum selesai.")
 			}
 		}
 	}
-	return uc.projects.ArchiveOrDelete(ctx, orgID, id)
+	if err := uc.projects.ArchiveOrDelete(ctx, claims.OrganizationID, id); err != nil {
+		return err
+	}
+	uc.publish(ctx, claims.OrganizationID, "workspace_updated")
+	return nil
 }
 
 // --- Members & Team (P17, P19, P31) ---
@@ -568,6 +645,9 @@ func (uc *CatalogUseCase) UpdateMemberProfile(ctx context.Context, claims auth.C
 	if !found {
 		return member.Member{}, errs.NotFound("Karyawan tidak ditemukan.")
 	}
+	if err := requireManagerMemberScope(ctx, uc.hr, claims, m); err != nil {
+		return member.Member{}, err
+	}
 
 	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
 		m.Name = strings.TrimSpace(*in.Name)
@@ -733,6 +813,9 @@ func (uc *CatalogUseCase) DecideMemberLeaveByManager(ctx context.Context, claims
 		}
 		m, err := uc.members.Get(txCtx, claims.OrganizationID, period.ID, memberID)
 		if err != nil {
+			return err
+		}
+		if err := requireManagerMemberScope(txCtx, uc.hr, claims, m); err != nil {
 			return err
 		}
 		next, req, ok := engine.DecideLeave(m, reqID, "manager", approve)
@@ -922,6 +1005,13 @@ func (uc *CatalogUseCase) VerifyCompetency(ctx context.Context, claims auth.Clai
 	if err != nil {
 		return member.Member{}, err
 	}
+	target, err := uc.members.Get(ctx, claims.OrganizationID, p.ID, memberID)
+	if err != nil {
+		return member.Member{}, err
+	}
+	if err := requireManagerMemberScope(ctx, uc.hr, claims, target); err != nil {
+		return member.Member{}, err
+	}
 	if err := uc.members.VerifyCompetency(ctx, claims.OrganizationID, memberID, compID, claims.UserID, uc.clock.Now().UTC()); err != nil {
 		return member.Member{}, err
 	}
@@ -935,6 +1025,9 @@ func (uc *CatalogUseCase) SetMemberAccessAndActive(ctx context.Context, claims a
 	}
 	m, err := uc.members.Get(ctx, claims.OrganizationID, p.ID, memberID)
 	if err != nil {
+		return member.Member{}, err
+	}
+	if err := requireManagerMemberScope(ctx, uc.hr, claims, m); err != nil {
 		return member.Member{}, err
 	}
 	if claims.MemberID == memberID && active != nil && !*active {
@@ -986,7 +1079,11 @@ func (uc *CatalogUseCase) RemindMember(ctx context.Context, claims auth.Claims, 
 	if err != nil {
 		return err
 	}
-	if _, err := uc.members.Get(ctx, claims.OrganizationID, p.ID, memberID); err != nil {
+	target, err := uc.members.Get(ctx, claims.OrganizationID, p.ID, memberID)
+	if err != nil {
+		return err
+	}
+	if err := requireManagerMemberScope(ctx, uc.hr, claims, target); err != nil {
 		return err
 	}
 	u, err := uc.auth.GetUserByMemberID(ctx, claims.OrganizationID, memberID)

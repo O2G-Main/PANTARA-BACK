@@ -17,15 +17,22 @@ import (
 func scanTask(row interface{ Scan(...any) error }) (task.Task, error) {
 	var t task.Task
 	var prioStr, statusStr, workStageStr, legacyRaw, asgnsRaw, commentsRaw, activityRaw string
+	var checklistRaw, origChecklistRaw, supportRaw, deadlineReqsRaw, resHistoryRaw string
 	var actual, quality sql.NullFloat64
-	var dnaRaw, extraRaw, changeRaw sql.NullString
+	var dnaRaw, dnaSourceRaw, extraRaw, changeRaw sql.NullString
 	var flowAt sql.NullTime
 
 	err := row.Scan(
-		&t.OrganizationID, &t.ID, &t.ProjectID, &t.PeriodID, &t.DepartmentID, &t.Title, &t.Description, &t.DueDate, &t.DueTime,
-		&prioStr, &statusStr, &workStageStr, &t.Proposal, &t.RemainingHours, &actual, &t.CompletedAt, &quality, &t.ExternalSource,
-		&extraRaw, &t.ResultNote, &changeRaw, &t.ResponseReason, &legacyRaw, &dnaRaw,
-		&asgnsRaw, &commentsRaw, &activityRaw, &flowAt, &t.IsArchived, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
+		&t.OrganizationID, &t.ID, &t.Division, &t.ManagerEmail, &t.ProjectID, &t.PeriodID, &t.DepartmentID,
+		&t.Title, &t.Description, &t.StartDate, &t.DueDate, &t.DueTime,
+		&prioStr, &statusStr, &workStageStr, &t.Proposal,
+		&t.IsContainer, &t.ParentTaskID, &t.ParentTaskTitle,
+		&t.RequiresReview, &checklistRaw, &origChecklistRaw, &t.DeliverableURL, &t.ReviewNote, &t.ReviewedBy, &t.BlockedReason,
+		&t.RemainingHours, &actual, &t.CompletedAt, &quality, &t.ExternalSource,
+		&extraRaw, &t.ResultNote, &changeRaw, &t.ResponseReason, &legacyRaw,
+		&dnaRaw, &t.DNAVersion, &t.DNAStatus, &dnaSourceRaw,
+		&asgnsRaw, &supportRaw, &deadlineReqsRaw, &resHistoryRaw,
+		&commentsRaw, &activityRaw, &flowAt, &t.IsArchived, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
 		if isNoRows(err) {
@@ -61,6 +68,21 @@ func scanTask(row interface{ Scan(...any) error }) (task.Task, error) {
 	if t.Assignments == nil {
 		t.Assignments = []task.Assignment{}
 	}
+	if checklistRaw != "" && checklistRaw != "[]" {
+		_ = json.Unmarshal([]byte(checklistRaw), &t.Checklist)
+	}
+	if origChecklistRaw != "" && origChecklistRaw != "[]" {
+		_ = json.Unmarshal([]byte(origChecklistRaw), &t.OriginalChecklist)
+	}
+	if supportRaw != "" && supportRaw != "[]" {
+		_ = json.Unmarshal([]byte(supportRaw), &t.SupportAssignments)
+	}
+	if deadlineReqsRaw != "" && deadlineReqsRaw != "[]" {
+		_ = json.Unmarshal([]byte(deadlineReqsRaw), &t.DeadlineRequests)
+	}
+	if resHistoryRaw != "" && resHistoryRaw != "[]" {
+		_ = json.Unmarshal([]byte(resHistoryRaw), &t.ResolutionHistory)
+	}
 	if commentsRaw != "" && commentsRaw != "[]" {
 		_ = json.Unmarshal([]byte(commentsRaw), &t.Comments)
 	}
@@ -70,8 +92,17 @@ func scanTask(row interface{ Scan(...any) error }) (task.Task, error) {
 	if dnaRaw.Valid && dnaRaw.String != "" {
 		var dna task.TaskDNA
 		if jErr := json.Unmarshal([]byte(dnaRaw.String), &dna); jErr == nil {
+			if dna.Requirements == nil {
+				dna.Requirements = []task.Requirement{}
+			}
+			if dna.Dependencies == nil {
+				dna.Dependencies = []task.Dependency{}
+			}
 			t.DNA = &dna
 		}
+	}
+	if dnaSourceRaw.Valid {
+		t.DNASourceSnapshot = dnaSourceRaw.String
 	}
 	if extraRaw.Valid && extraRaw.String != "" {
 		var extra task.ExtraTimeRequest
@@ -88,7 +119,7 @@ func scanTask(row interface{ Scan(...any) error }) (task.Task, error) {
 	return t, nil
 }
 
-const taskCols = `organization_id, id, project_id, period_id, department_id, title, description, due_date, due_time, priority, status, work_stage, proposal, remaining_hours, actual_hours, completed_at, quality_score, external_source, extra_time_json, result_note, change_request_json, response_reason, legacy_competency_ids_json, dna_json, assignments_json, comments_json, activity_json, flow_started_at, is_archived, created_by, created_at, updated_at`
+const taskCols = `organization_id, id, division, manager_email, project_id, period_id, department_id, title, description, start_date, due_date, due_time, priority, status, work_stage, proposal, is_container, parent_task_id, parent_task_title, requires_review, checklist_json, original_checklist_json, deliverable_url, review_note, reviewed_by, blocked_reason, remaining_hours, actual_hours, completed_at, quality_score, external_source, extra_time_json, result_note, change_request_json, response_reason, legacy_competency_ids_json, dna_json, dna_version, dna_status, dna_source_json, assignments_json, support_assignments_json, deadline_requests_json, resolution_history_json, comments_json, activity_json, flow_started_at, is_archived, created_by, created_at, updated_at`
 
 func (r TaskRepo) List(ctx context.Context, orgID, periodID string, includeArchived bool) ([]task.Task, error) {
 	q := `SELECT ` + taskCols + ` FROM tasks WHERE organization_id = $1`
@@ -139,10 +170,18 @@ func (r TaskRepo) NextTaskCode(ctx context.Context, orgID string) (string, error
 	return fmt.Sprintf("TGS-%04d", seq), nil
 }
 
+func marshalJSONArray(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil || string(b) == "null" {
+		return "[]"
+	}
+	return string(b)
+}
+
 func marshalTaskFields(t task.Task) (
 	dueTime, workStage string,
-	legacyRaw, asgnsRaw, commentsRaw, activityRaw string,
-	dnaVal, extraVal, changeVal sql.NullString,
+	legacyRaw, asgnsRaw, checklistRaw, origChecklistRaw, supportRaw, deadlineReqsRaw, resHistoryRaw, commentsRaw, activityRaw string,
+	dnaVal, dnaSourceVal, extraVal, changeVal sql.NullString,
 	actualVal, qualityVal sql.NullFloat64,
 	flowVal sql.NullTime,
 ) {
@@ -153,21 +192,22 @@ func marshalTaskFields(t task.Task) (
 	if t.WorkStage.IsValid() {
 		workStage = string(t.WorkStage)
 	}
-	b1, _ := json.Marshal(t.CompetencyIDs)
-	b2, _ := json.Marshal(t.Assignments)
-	b3, _ := json.Marshal(t.Comments)
-	if string(b3) == "null" {
-		b3 = []byte("[]")
-	}
-	b4, _ := json.Marshal(t.Activity)
-	if string(b4) == "null" {
-		b4 = []byte("[]")
-	}
-	legacyRaw, asgnsRaw, commentsRaw, activityRaw = string(b1), string(b2), string(b3), string(b4)
+	legacyRaw = marshalJSONArray(t.CompetencyIDs)
+	asgnsRaw = marshalJSONArray(t.Assignments)
+	checklistRaw = marshalJSONArray(t.Checklist)
+	origChecklistRaw = marshalJSONArray(t.OriginalChecklist)
+	supportRaw = marshalJSONArray(t.SupportAssignments)
+	deadlineReqsRaw = marshalJSONArray(t.DeadlineRequests)
+	resHistoryRaw = marshalJSONArray(t.ResolutionHistory)
+	commentsRaw = marshalJSONArray(t.Comments)
+	activityRaw = marshalJSONArray(t.Activity)
 	if t.DNA != nil {
 		if b, err := json.Marshal(t.DNA); err == nil {
 			dnaVal = sql.NullString{String: string(b), Valid: true}
 		}
+	}
+	if t.DNASourceSnapshot != "" {
+		dnaSourceVal = sql.NullString{String: t.DNASourceSnapshot, Valid: true}
 	}
 	if t.ExtraTime != nil {
 		if b, err := json.Marshal(t.ExtraTime); err == nil {
@@ -192,20 +232,20 @@ func marshalTaskFields(t task.Task) (
 }
 
 func (r TaskRepo) Create(ctx context.Context, t task.Task) error {
-	dueTime, workStage, legacyRaw, asgnsRaw, commentsRaw, activityRaw, dnaVal, extraVal, changeVal, actualVal, qualityVal, flowVal := marshalTaskFields(t)
+	dueTime, workStage, legacyRaw, asgnsRaw, checklistRaw, origChecklistRaw, supportRaw, deadlineReqsRaw, resHistoryRaw, commentsRaw, activityRaw, dnaVal, dnaSourceVal, extraVal, changeVal, actualVal, qualityVal, flowVal := marshalTaskFields(t)
 	_, err := r.exec(ctx).ExecContext(ctx, r.q(`
-		INSERT INTO tasks (organization_id, id, project_id, period_id, department_id, title, description, due_date, due_time, priority, status, work_stage, proposal, remaining_hours, actual_hours, completed_at, quality_score, external_source, extra_time_json, result_note, change_request_json, response_reason, legacy_competency_ids_json, dna_json, assignments_json, comments_json, activity_json, flow_started_at, is_archived, created_by, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
-	`), t.OrganizationID, t.ID, t.ProjectID, t.PeriodID, t.DepartmentID, t.Title, t.Description, t.DueDate, dueTime, string(t.Priority), string(t.Status), workStage, t.Proposal, t.RemainingHours, actualVal, t.CompletedAt, qualityVal, t.ExternalSource, extraVal, t.ResultNote, changeVal, t.ResponseReason, legacyRaw, dnaVal, asgnsRaw, commentsRaw, activityRaw, flowVal, t.IsArchived, t.CreatedBy, t.CreatedAt, t.UpdatedAt)
+		INSERT INTO tasks (`+taskCols+`)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45,$46,$47,$48,$49,$50,$51)
+	`), t.OrganizationID, t.ID, t.Division, t.ManagerEmail, t.ProjectID, t.PeriodID, t.DepartmentID, t.Title, t.Description, t.StartDate, t.DueDate, dueTime, string(t.Priority), string(t.Status), workStage, t.Proposal, t.IsContainer, t.ParentTaskID, t.ParentTaskTitle, t.RequiresReview, checklistRaw, origChecklistRaw, t.DeliverableURL, t.ReviewNote, t.ReviewedBy, t.BlockedReason, t.RemainingHours, actualVal, t.CompletedAt, qualityVal, t.ExternalSource, extraVal, t.ResultNote, changeVal, t.ResponseReason, legacyRaw, dnaVal, t.DNAVersion, t.DNAStatus, dnaSourceVal, asgnsRaw, supportRaw, deadlineReqsRaw, resHistoryRaw, commentsRaw, activityRaw, flowVal, t.IsArchived, t.CreatedBy, t.CreatedAt, t.UpdatedAt)
 	return err
 }
 
 func (r TaskRepo) Update(ctx context.Context, t task.Task) error {
-	dueTime, workStage, legacyRaw, asgnsRaw, commentsRaw, activityRaw, dnaVal, extraVal, changeVal, actualVal, qualityVal, flowVal := marshalTaskFields(t)
+	dueTime, workStage, legacyRaw, asgnsRaw, checklistRaw, origChecklistRaw, supportRaw, deadlineReqsRaw, resHistoryRaw, commentsRaw, activityRaw, dnaVal, dnaSourceVal, extraVal, changeVal, actualVal, qualityVal, flowVal := marshalTaskFields(t)
 	res, err := r.exec(ctx).ExecContext(ctx, r.q(`
-		UPDATE tasks SET project_id=$1, period_id=$2, department_id=$3, title=$4, description=$5, due_date=$6, due_time=$7, priority=$8, status=$9, work_stage=$10, proposal=$11, remaining_hours=$12, actual_hours=$13, completed_at=$14, quality_score=$15, external_source=$16, extra_time_json=$17, result_note=$18, change_request_json=$19, response_reason=$20, legacy_competency_ids_json=$21, dna_json=$22, assignments_json=$23, comments_json=$24, activity_json=$25, flow_started_at=COALESCE(flow_started_at, $26), is_archived=$27, updated_at=$28
-		WHERE organization_id=$29 AND id=$30
-	`), t.ProjectID, t.PeriodID, t.DepartmentID, t.Title, t.Description, t.DueDate, dueTime, string(t.Priority), string(t.Status), workStage, t.Proposal, t.RemainingHours, actualVal, t.CompletedAt, qualityVal, t.ExternalSource, extraVal, t.ResultNote, changeVal, t.ResponseReason, legacyRaw, dnaVal, asgnsRaw, commentsRaw, activityRaw, flowVal, t.IsArchived, t.UpdatedAt, t.OrganizationID, t.ID)
+		UPDATE tasks SET division=$1, manager_email=$2, project_id=$3, period_id=$4, department_id=$5, title=$6, description=$7, start_date=$8, due_date=$9, due_time=$10, priority=$11, status=$12, work_stage=$13, proposal=$14, is_container=$15, parent_task_id=$16, parent_task_title=$17, requires_review=$18, checklist_json=$19, original_checklist_json=$20, deliverable_url=$21, review_note=$22, reviewed_by=$23, blocked_reason=$24, remaining_hours=$25, actual_hours=$26, completed_at=$27, quality_score=$28, external_source=$29, extra_time_json=$30, result_note=$31, change_request_json=$32, response_reason=$33, legacy_competency_ids_json=$34, dna_json=$35, dna_version=$36, dna_status=$37, dna_source_json=$38, assignments_json=$39, support_assignments_json=$40, deadline_requests_json=$41, resolution_history_json=$42, comments_json=$43, activity_json=$44, flow_started_at=COALESCE(flow_started_at, $45), is_archived=$46, updated_at=$47
+		WHERE organization_id=$48 AND id=$49
+	`), t.Division, t.ManagerEmail, t.ProjectID, t.PeriodID, t.DepartmentID, t.Title, t.Description, t.StartDate, t.DueDate, dueTime, string(t.Priority), string(t.Status), workStage, t.Proposal, t.IsContainer, t.ParentTaskID, t.ParentTaskTitle, t.RequiresReview, checklistRaw, origChecklistRaw, t.DeliverableURL, t.ReviewNote, t.ReviewedBy, t.BlockedReason, t.RemainingHours, actualVal, t.CompletedAt, qualityVal, t.ExternalSource, extraVal, t.ResultNote, changeVal, t.ResponseReason, legacyRaw, dnaVal, t.DNAVersion, t.DNAStatus, dnaSourceVal, asgnsRaw, supportRaw, deadlineReqsRaw, resHistoryRaw, commentsRaw, activityRaw, flowVal, t.IsArchived, t.UpdatedAt, t.OrganizationID, t.ID)
 	if err != nil {
 		return err
 	}

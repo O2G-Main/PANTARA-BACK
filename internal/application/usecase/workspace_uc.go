@@ -15,6 +15,7 @@ import (
 	"github.com/Orang2-BU/pantara-back/internal/domain/errs"
 	"github.com/Orang2-BU/pantara-back/internal/domain/member"
 	"github.com/Orang2-BU/pantara-back/internal/domain/project"
+	"github.com/Orang2-BU/pantara-back/internal/domain/resolution"
 	"github.com/Orang2-BU/pantara-back/internal/domain/task"
 	"github.com/Orang2-BU/pantara-back/internal/domain/workspace"
 )
@@ -28,13 +29,16 @@ type BootstrapState struct {
 	HRSettings         *workspace.HRSettings         `json:"hrSettings,omitempty"`
 	Competencies       []member.Competency           `json:"competencies"`
 	Members            []member.Member               `json:"members"`
-	Divisions          []string                      `json:"divisions,omitempty"`
+	ManagementScopes   []workspace.TeamManagement    `json:"managementScopes"`
+	Teams              []workspace.OrganizationTeam  `json:"teams"`
+	Divisions          []string                      `json:"divisions"`
 	Departments        []workspace.Department        `json:"departments,omitempty"`
 	Announcements      []workspace.Announcement      `json:"announcements,omitempty"`
 	HubDirectory       []workspace.DirectoryEntry    `json:"hubDirectory,omitempty"`
 	Projects           []project.Project             `json:"projects"`
 	Tasks              []task.Task                   `json:"tasks"`
 	Decisions          []decision.Decision           `json:"decisions"`
+	ResolutionPlans    []resolution.Plan             `json:"resolutionPlans"`
 	HRRequests         []workspace.HRRequest         `json:"hrRequests,omitempty"`
 	HRFollowUps        *workspace.HRFollowUps        `json:"hrFollowUps,omitempty"`
 	PerformanceConfig  *workspace.PerformanceConfig  `json:"performanceConfig,omitempty"`
@@ -54,22 +58,23 @@ type BillingSummary struct {
 
 // WorkspaceUseCase handles org settings, periods, onboarding, recommendation presets, and billing.
 type WorkspaceUseCase struct {
-	tx       port.TxManager
-	ws       port.WorkspaceRepository
-	comps    port.CompetencyRepository
-	members  port.MemberRepository
-	projects port.ProjectRepository
-	tasks    port.TaskRepository
-	decs     port.DecisionRepository
-	auth     port.AuthRepository
-	hr       port.HRRepository
-	hub      port.HubRepository
-	hubUC    *HubUseCase
-	bus      port.EventBus
-	tokens   port.TokenService
-	mailer   port.Mailer
-	clock    port.Clock
-	baseURL  string
+	tx          port.TxManager
+	ws          port.WorkspaceRepository
+	comps       port.CompetencyRepository
+	members     port.MemberRepository
+	projects    port.ProjectRepository
+	tasks       port.TaskRepository
+	decs        port.DecisionRepository
+	auth        port.AuthRepository
+	hr          port.HRRepository
+	hub         port.HubRepository
+	resolutions port.ResolutionRepository
+	hubUC       *HubUseCase
+	bus         port.EventBus
+	tokens      port.TokenService
+	mailer      port.Mailer
+	clock       port.Clock
+	baseURL     string
 }
 
 func NewWorkspaceUseCase(
@@ -83,6 +88,7 @@ func NewWorkspaceUseCase(
 	authRepo port.AuthRepository,
 	hr port.HRRepository,
 	hub port.HubRepository,
+	resolutions port.ResolutionRepository,
 	hubUC *HubUseCase,
 	bus port.EventBus,
 	tokens port.TokenService,
@@ -91,22 +97,23 @@ func NewWorkspaceUseCase(
 	baseURL string,
 ) *WorkspaceUseCase {
 	return &WorkspaceUseCase{
-		tx:       tx,
-		ws:       ws,
-		comps:    comps,
-		members:  members,
-		projects: projects,
-		tasks:    tasks,
-		decs:     decs,
-		auth:     authRepo,
-		hr:       hr,
-		hub:      hub,
-		hubUC:    hubUC,
-		bus:      bus,
-		tokens:   tokens,
-		mailer:   mailer,
-		clock:    clock,
-		baseURL:  strings.TrimRight(baseURL, "/"),
+		tx:          tx,
+		ws:          ws,
+		comps:       comps,
+		members:     members,
+		projects:    projects,
+		tasks:       tasks,
+		decs:        decs,
+		auth:        authRepo,
+		hr:          hr,
+		hub:         hub,
+		resolutions: resolutions,
+		hubUC:       hubUC,
+		bus:         bus,
+		tokens:      tokens,
+		mailer:      mailer,
+		clock:       clock,
+		baseURL:     strings.TrimRight(baseURL, "/"),
 	}
 }
 
@@ -172,7 +179,10 @@ func (uc *WorkspaceUseCase) Bootstrap(ctx context.Context, claims auth.Claims, p
 		return BootstrapState{}, err
 	}
 
-	var divisions []string
+	divisions := []string{}
+	managementScopes := []workspace.TeamManagement{}
+	teams := []workspace.OrganizationTeam{}
+	resolutionPlans := []resolution.Plan{}
 	var departments []workspace.Department
 	var announcements []workspace.Announcement
 	var hubDirectory []workspace.DirectoryEntry
@@ -188,6 +198,42 @@ func (uc *WorkspaceUseCase) Bootstrap(ctx context.Context, claims auth.Claims, p
 			return BootstrapState{}, err
 		}
 		divisions = divs
+
+		allScopes, err := uc.hr.ListDivisionManagers(ctx, claims.OrganizationID)
+		if err != nil {
+			return BootstrapState{}, err
+		}
+		allTeams, err := uc.hr.ListTeams(ctx, claims.OrganizationID)
+		if err != nil {
+			return BootstrapState{}, err
+		}
+
+		if claims.Role.IsHR() || claims.Role == auth.RoleAdmin {
+			managementScopes = allScopes
+			teams = allTeams
+		} else if claims.Role.CanManage() {
+			for _, sc := range allScopes {
+				if strings.EqualFold(strings.TrimSpace(sc.ManagerEmail), strings.TrimSpace(claims.Email)) {
+					managementScopes = append(managementScopes, sc)
+				}
+			}
+			managedDiv := ""
+			if len(managementScopes) == 1 {
+				managedDiv = strings.TrimSpace(managementScopes[0].Division)
+			}
+			if managedDiv != "" {
+				divisions = []string{managedDiv}
+				for _, tm := range allTeams {
+					if strings.EqualFold(strings.TrimSpace(tm.Division), managedDiv) {
+						teams = append(teams, tm)
+					}
+				}
+			} else {
+				divisions = []string{}
+			}
+		} else {
+			teams = allTeams
+		}
 
 		hs, err := uc.hr.GetHRSettings(ctx, claims.OrganizationID)
 		if err != nil {
@@ -242,6 +288,87 @@ func (uc *WorkspaceUseCase) Bootstrap(ctx context.Context, claims auth.Claims, p
 		}
 	}
 
+	allMembersByID := make(map[string]member.Member, len(members))
+	for _, m := range members {
+		allMembersByID[m.ID] = m
+	}
+
+	if uc.resolutions != nil {
+		allPlans, pErr := uc.resolutions.List(ctx, claims.OrganizationID)
+		if pErr != nil {
+			return BootstrapState{}, pErr
+		}
+		taskByID := make(map[string]task.Task, len(tasks))
+		for _, t := range tasks {
+			taskByID[t.ID] = t
+		}
+		managedDiv := ""
+		if claims.Role == auth.RoleManager && len(managementScopes) == 1 {
+			managedDiv = strings.TrimSpace(managementScopes[0].Division)
+		}
+		for _, p := range allPlans {
+			if !PlanVisibleTo(p, claims, managedDiv, allMembersByID, taskByID) {
+				continue
+			}
+			resolutionPlans = append(resolutionPlans, SafePlanForActor(p, claims, taskByID))
+		}
+	}
+
+	// Enforce division-level least-privilege isolation for Manager accounts.
+	if claims.Role == auth.RoleManager {
+		managedDiv := ""
+		if len(managementScopes) == 1 {
+			managedDiv = strings.TrimSpace(managementScopes[0].Division)
+		}
+		filteredMembers := make([]member.Member, 0, len(members))
+		for _, m := range members {
+			if managedDiv != "" && strings.EqualFold(strings.TrimSpace(m.Division), managedDiv) {
+				filteredMembers = append(filteredMembers, m)
+			}
+		}
+		members = filteredMembers
+
+		filteredTasks := make([]task.Task, 0, len(tasks))
+		allowedTaskIDs := make(map[string]bool, len(tasks))
+		allowedProjIDs := make(map[string]bool, len(projects))
+		for _, t := range tasks {
+			if taskInManagerDivision(t, managedDiv, allMembersByID, claims.Email) {
+				filteredTasks = append(filteredTasks, t)
+				allowedTaskIDs[t.ID] = true
+				if t.ProjectID != "" {
+					allowedProjIDs[t.ProjectID] = true
+				}
+			}
+		}
+		tasks = filteredTasks
+
+		filteredProjects := make([]project.Project, 0, len(projects))
+		for _, p := range projects {
+			if (managedDiv != "" && strings.EqualFold(strings.TrimSpace(p.Division), managedDiv)) || allowedProjIDs[p.ID] {
+				filteredProjects = append(filteredProjects, p)
+			}
+		}
+		projects = filteredProjects
+
+		filteredDecs := make([]decision.Decision, 0, len(decisions))
+		for _, d := range decisions {
+			if allowedTaskIDs[d.TaskID] {
+				filteredDecs = append(filteredDecs, d)
+			}
+		}
+		decisions = filteredDecs
+
+		if departments != nil {
+			filteredDepts := make([]workspace.Department, 0, len(departments))
+			for _, d := range departments {
+				if managedDiv != "" && strings.EqualFold(strings.TrimSpace(d.Name), managedDiv) {
+					filteredDepts = append(filteredDepts, d)
+				}
+			}
+			departments = filteredDepts
+		}
+	}
+
 	// Enforce least-privilege scope for anggota: filter tasks/decisions to assigned or @mentioned tasks
 	// and strip other members' confidential HR/leave/email fields.
 	if claims.Role == auth.RoleMember {
@@ -284,6 +411,8 @@ func (uc *WorkspaceUseCase) Bootstrap(ctx context.Context, claims auth.Claims, p
 		HRSettings:         hrSettings,
 		Competencies:       comps,
 		Members:            members,
+		ManagementScopes:   managementScopes,
+		Teams:              teams,
 		Divisions:          divisions,
 		Departments:        departments,
 		Announcements:      announcements,
@@ -291,6 +420,7 @@ func (uc *WorkspaceUseCase) Bootstrap(ctx context.Context, claims auth.Claims, p
 		Projects:           projects,
 		Tasks:              tasks,
 		Decisions:          decisions,
+		ResolutionPlans:    resolutionPlans,
 		HRRequests:         hrRequests,
 		HRFollowUps:        hrFollowUps,
 		PerformanceConfig:  perfCfg,
@@ -340,7 +470,7 @@ func (uc *WorkspaceUseCase) UpdateOrganization(ctx context.Context, orgID, name,
 
 // OnboardingInput represents the 3-step initial workspace setup wizard (P9).
 type OnboardingInput struct {
-	HoursPerWeek float64 `json:"hoursPerWeek"`
+	HoursPerWeek float64              `json:"hoursPerWeek"`
 	PeriodType   workspace.PeriodType `json:"periodType"`
 	Invites      []struct {
 		Name  string `json:"name"`

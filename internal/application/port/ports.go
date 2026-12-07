@@ -9,6 +9,7 @@ import (
 	"github.com/Orang2-BU/pantara-back/internal/domain/member"
 	"github.com/Orang2-BU/pantara-back/internal/domain/notification"
 	"github.com/Orang2-BU/pantara-back/internal/domain/project"
+	"github.com/Orang2-BU/pantara-back/internal/domain/resolution"
 	"github.com/Orang2-BU/pantara-back/internal/domain/task"
 	"github.com/Orang2-BU/pantara-back/internal/domain/workspace"
 )
@@ -130,13 +131,15 @@ type MemberRepository interface {
 	SetAccess(ctx context.Context, orgID, memberID string, role auth.Role) error
 }
 
-// ProjectRepository persists projects scoped to an organization.
+// ProjectRepository persists projects and collaborative project canvases scoped to an organization.
 type ProjectRepository interface {
 	List(ctx context.Context, orgID string, includeArchived bool) ([]project.Project, error)
 	Get(ctx context.Context, orgID, id string) (project.Project, error)
 	Create(ctx context.Context, p project.Project) error
 	Update(ctx context.Context, p project.Project) error
 	ArchiveOrDelete(ctx context.Context, orgID, id string) error
+	GetCanvas(ctx context.Context, orgID, projectID string) (workspace.CanvasDocument, error)
+	SaveCanvas(ctx context.Context, orgID, projectID string, expectedRev int, doc workspace.CanvasDocument) (workspace.CanvasDocument, error)
 }
 
 // TaskRepository persists tasks, TaskDNAs, and assignments.
@@ -176,6 +179,11 @@ type HRRepository interface {
 	ListDivisions(ctx context.Context, orgID string) ([]string, error)
 	CreateDivision(ctx context.Context, orgID, name string) error
 	RenameDivision(ctx context.Context, orgID, oldName, newName string) error
+	ListDivisionManagers(ctx context.Context, orgID string) ([]workspace.TeamManagement, error)
+	GetManagedDivision(ctx context.Context, orgID, managerEmail string) (string, error)
+	SaveDivisionManager(ctx context.Context, orgID, division, managerEmail string, at time.Time) error
+	ListTeams(ctx context.Context, orgID string) ([]workspace.OrganizationTeam, error)
+	SaveTeam(ctx context.Context, orgID, division, name, previous string, at time.Time) error
 	PlaceMembers(ctx context.Context, orgID string, memberIDs []string, division string, team *string) error
 	ListHRRequests(ctx context.Context, orgID, statusFilter string) ([]workspace.HRRequest, error)
 	GetHRRequest(ctx context.Context, orgID, id string) (workspace.HRRequest, error)
@@ -185,6 +193,14 @@ type HRRepository interface {
 	CreatePerformanceReview(ctx context.Context, rev workspace.PerformanceReview) error
 	GetFollowUps(ctx context.Context, orgID string) (workspace.HRFollowUps, error)
 	SaveFollowUp(ctx context.Context, orgID, kind, itemKey string, payloadJSON []byte, updatedBy string, at time.Time) error
+}
+
+// ResolutionRepository persists task adjustment & split plans with optimistic locking.
+type ResolutionRepository interface {
+	List(ctx context.Context, orgID string) ([]resolution.Plan, error)
+	Get(ctx context.Context, orgID, id string) (resolution.Plan, error)
+	GetForUpdate(ctx context.Context, orgID, id string) (resolution.Plan, error)
+	Save(ctx context.Context, orgID string, plan resolution.Plan) error
 }
 
 // HubRepository persists collaboration hub departments, guests, and organization announcements.

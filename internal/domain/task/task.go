@@ -23,11 +23,11 @@ func (p Priority) IsValid() bool {
 type Status string
 
 const (
-	StatusDraft    Status = "draf"
-	StatusOpen     Status = "belum"
-	StatusWaiting  Status = "menunggu"
-	StatusRunning  Status = "berjalan"
-	StatusDone     Status = "selesai"
+	StatusDraft   Status = "draf"
+	StatusOpen    Status = "belum"
+	StatusWaiting Status = "menunggu"
+	StatusRunning Status = "berjalan"
+	StatusDone    Status = "selesai"
 )
 
 func (s Status) IsValid() bool {
@@ -51,11 +51,12 @@ const (
 	WorkStageTodo    WorkStage = "todo"
 	WorkStageDoing   WorkStage = "doing"
 	WorkStageBlocked WorkStage = "blocked"
+	WorkStageReview  WorkStage = "review"
 	WorkStageDone    WorkStage = "done"
 )
 
 func (w WorkStage) IsValid() bool {
-	return w == WorkStageTodo || w == WorkStageDoing || w == WorkStageBlocked || w == WorkStageDone
+	return w == WorkStageTodo || w == WorkStageDoing || w == WorkStageBlocked || w == WorkStageReview || w == WorkStageDone
 }
 
 // Comment captures a discussion message and optional member @mentions on a task.
@@ -150,40 +151,144 @@ type ChangeRequest struct {
 	Status   string `json:"status"` // "pending" | "reviewed"
 }
 
+// ChecklistItem represents one concrete deliverable step inside a task.
+type ChecklistItem struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+	Done bool   `json:"done"`
+}
+
+// SupportAssignment tracks an assigned peer helper assisting the primary assignee.
+type SupportAssignment struct {
+	MemberID    string  `json:"memberId"`
+	Hours       float64 `json:"hours"`
+	Note        string  `json:"note"`
+	ConfirmedAt string  `json:"confirmedAt"`
+	CompletedAt string  `json:"completedAt,omitempty"`
+}
+
+// DeadlineRequest records a schedule adjustment proposal tied to resolution/self requests.
+type DeadlineRequest struct {
+	ID           string `json:"id"`
+	MemberID     string `json:"memberId"`
+	RequestedAt  string `json:"requestedAt"`
+	PreviousDate string `json:"previousDate"`
+	PreviousTime string `json:"previousTime"`
+	DueDate      string `json:"dueDate"`
+	DueTime      string `json:"dueTime"`
+	Reason       string `json:"reason"`
+	Status       string `json:"status"`
+	DecidedAt    string `json:"decidedAt,omitempty"`
+	DecidedBy    string `json:"decidedBy,omitempty"`
+	Response     string `json:"response,omitempty"`
+}
+
+// ResolutionHistoryEntry snapshots a task's prior state before a resolution plan was applied.
+type ResolutionHistoryEntry struct {
+	PlanID string         `json:"planId"`
+	Before map[string]any `json:"before"`
+	At     string         `json:"at"`
+}
+
+// ApiDNARequirement serializes a single skill entry for the versioned Task DNA proposal/confirmation API.
+type ApiDNARequirement struct {
+	CompetencyID   string   `json:"competencyId"`
+	Level          int      `json:"level"`
+	P              *float64 `json:"p"`
+	ReviewRequired bool     `json:"reviewRequired"`
+}
+
+// ApiDNADependency serializes a prerequisite edge for the versioned Task DNA proposal/confirmation API.
+type ApiDNADependency struct {
+	TaskID string   `json:"taskId"`
+	P      *float64 `json:"p"`
+	Status string   `json:"status"`
+}
+
+// ApiTaskDNA matches frontend parseTaskDna in task-dna-contract.ts.
+type ApiTaskDNA struct {
+	Version        int                 `json:"version"`
+	Status         string              `json:"status"`
+	Model          *string             `json:"model"`
+	Prompt         string              `json:"prompt"`
+	Requirements   []ApiDNARequirement `json:"requirements"`
+	Complexity     *int                `json:"complexity"`
+	EffortSize     *string             `json:"effortSize"`
+	EffortHours    *float64            `json:"effortHours"`
+	Dependencies   []ApiDNADependency  `json:"dependencies"`
+	ReviewRequired bool                `json:"reviewRequired"`
+	Confirmed      bool                `json:"confirmed"`
+}
+
+// EffortHoursForSize returns the deterministic baseline hours for an effort tier.
+func EffortHoursForSize(size EffortSize) float64 {
+	switch size {
+	case EffortS:
+		return 3
+	case EffortM:
+		return 6
+	case EffortL:
+		return 12
+	case EffortXL:
+		return 20
+	default:
+		return 0
+	}
+}
+
 // Task represents an operational work item inside a project and period.
 type Task struct {
-	ID             string            `json:"id"`
-	OrganizationID string            `json:"organizationId,omitempty"`
-	ProjectID      string            `json:"projectId"`
-	PeriodID       string            `json:"periodId,omitempty"`
-	DepartmentID   string            `json:"departmentId,omitempty"`
-	Title          string            `json:"title"`
-	Description    string            `json:"description"`
-	DueDate        string            `json:"dueDate"`
-	DueTime        string            `json:"dueTime,omitempty"`
-	Priority       Priority          `json:"priority"`
-	Status         Status            `json:"status"`
-	WorkStage      WorkStage         `json:"workStage,omitempty"`
-	Proposal       bool              `json:"proposal,omitempty"`
-	Assignments    []Assignment      `json:"assignments"`
-	RemainingHours float64           `json:"remainingHours"`
-	CreatedAt      string            `json:"createdAt"`
-	DNA            *TaskDNA          `json:"dna,omitempty"`
-	CompetencyIDs  []string          `json:"competencyIds"`
-	ResponseReason string            `json:"responseReason,omitempty"`
-	ChangeRequest  *ChangeRequest    `json:"changeRequest,omitempty"`
-	ActualHours    *float64          `json:"actualHours,omitempty"`
-	CompletedAt    string            `json:"completedAt,omitempty"`
-	QualityScore   *float64          `json:"qualityScore,omitempty"`
-	ExternalSource string            `json:"externalSource,omitempty"`
-	ExtraTime      *ExtraTimeRequest `json:"extraTime,omitempty"`
-	ResultNote     string            `json:"resultNote,omitempty"`
-	Comments       []Comment         `json:"comments,omitempty"`
-	Activity       []ActivityEntry   `json:"activity,omitempty"`
-	FlowStartedAt  *time.Time        `json:"flowStartedAt,omitempty"`
-	IsArchived     bool              `json:"isArchived,omitempty"`
-	CreatedBy      string            `json:"createdBy,omitempty"`
-	UpdatedAt      time.Time         `json:"updatedAt,omitempty"`
+	ID                 string                   `json:"id"`
+	OrganizationID     string                   `json:"organizationId,omitempty"`
+	Division           string                   `json:"division,omitempty"`
+	ManagerEmail       string                   `json:"managerEmail,omitempty"`
+	ProjectID          string                   `json:"projectId"`
+	PeriodID           string                   `json:"periodId,omitempty"`
+	DepartmentID       string                   `json:"departmentId,omitempty"`
+	Title              string                   `json:"title"`
+	Description        string                   `json:"description"`
+	StartDate          string                   `json:"startDate,omitempty"`
+	DueDate            string                   `json:"dueDate"`
+	DueTime            string                   `json:"dueTime,omitempty"`
+	Priority           Priority                 `json:"priority"`
+	Status             Status                   `json:"status"`
+	WorkStage          WorkStage                `json:"workStage,omitempty"`
+	Proposal           bool                     `json:"proposal,omitempty"`
+	IsContainer        bool                     `json:"isContainer,omitempty"`
+	ParentTaskID       string                   `json:"parentTaskId,omitempty"`
+	ParentTaskTitle    string                   `json:"parentTaskTitle,omitempty"`
+	RequiresReview     bool                     `json:"requiresReview,omitempty"`
+	Checklist          []ChecklistItem          `json:"checklist,omitempty"`
+	OriginalChecklist  []ChecklistItem          `json:"originalChecklist,omitempty"`
+	DeliverableURL     string                   `json:"deliverableUrl,omitempty"`
+	ReviewNote         string                   `json:"reviewNote,omitempty"`
+	ReviewedBy         string                   `json:"reviewedBy,omitempty"`
+	BlockedReason      string                   `json:"blockedReason,omitempty"`
+	Assignments        []Assignment             `json:"assignments"`
+	SupportAssignments []SupportAssignment      `json:"supportAssignments,omitempty"`
+	DeadlineRequests   []DeadlineRequest        `json:"deadlineRequests,omitempty"`
+	ResolutionHistory  []ResolutionHistoryEntry `json:"resolutionHistory,omitempty"`
+	RemainingHours     float64                  `json:"remainingHours"`
+	CreatedAt          string                   `json:"createdAt"`
+	DNA                *TaskDNA                 `json:"dna,omitempty"`
+	DNAVersion         int                      `json:"-"`
+	DNAStatus          string                   `json:"-"`
+	DNASourceSnapshot  string                   `json:"-"`
+	CompetencyIDs      []string                 `json:"competencyIds"`
+	ResponseReason     string                   `json:"responseReason,omitempty"`
+	ChangeRequest      *ChangeRequest           `json:"changeRequest,omitempty"`
+	ActualHours        *float64                 `json:"actualHours,omitempty"`
+	CompletedAt        string                   `json:"completedAt,omitempty"`
+	QualityScore       *float64                 `json:"qualityScore,omitempty"`
+	ExternalSource     string                   `json:"externalSource,omitempty"`
+	ExtraTime          *ExtraTimeRequest        `json:"extraTime,omitempty"`
+	ResultNote         string                   `json:"resultNote,omitempty"`
+	Comments           []Comment                `json:"comments,omitempty"`
+	Activity           []ActivityEntry          `json:"activity,omitempty"`
+	FlowStartedAt      *time.Time               `json:"flowStartedAt,omitempty"`
+	IsArchived         bool                     `json:"isArchived,omitempty"`
+	CreatedBy          string                   `json:"createdBy,omitempty"`
+	UpdatedAt          time.Time                `json:"updatedAt,omitempty"`
 }
 
 // EffectiveWorkStage mirrors frontend workflow stage derivation.
@@ -200,13 +305,18 @@ func (t Task) EffectiveWorkStage() WorkStage {
 	return WorkStageTodo
 }
 
-// CanMemberRead reports whether memberID is assigned or mentioned on this task.
+// CanMemberRead reports whether memberID is assigned, supporting, or mentioned on this task.
 func (t Task) CanMemberRead(memberID string) bool {
 	if memberID == "" {
 		return false
 	}
 	for _, a := range t.Assignments {
 		if a.MemberID == memberID {
+			return true
+		}
+	}
+	for _, s := range t.SupportAssignments {
+		if s.MemberID == memberID {
 			return true
 		}
 	}

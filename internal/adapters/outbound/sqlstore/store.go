@@ -146,7 +146,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, string(raw)); err != nil {
 			return fmt.Errorf("apply migration %s: %w", name, err)
 		}
-		if s.dialect == DialectSQLite && name == "001_init.sql" {
+		if s.dialect == DialectSQLite && (name == "001_init.sql" || name == "004_team_scope_canvas_resolution.sql") {
 			if err := s.ensureSQLiteColumns(ctx); err != nil {
 				return fmt.Errorf("upgrade sqlite columns: %w", err)
 			}
@@ -163,12 +163,35 @@ func (s *Store) ensureSQLiteColumns(ctx context.Context) error {
 		col string
 		ddl string
 	}{
+		"projects": {
+			{col: "division", ddl: "TEXT NOT NULL DEFAULT ''"},
+			{col: "kind", ddl: "TEXT NOT NULL DEFAULT ''"},
+		},
 		"tasks": {
 			{col: "department_id", ddl: "TEXT NOT NULL DEFAULT ''"},
 			{col: "work_stage", ddl: "TEXT NOT NULL DEFAULT ''"},
 			{col: "proposal", ddl: "INTEGER NOT NULL DEFAULT 0"},
 			{col: "comments_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
 			{col: "activity_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
+			{col: "division", ddl: "TEXT NOT NULL DEFAULT ''"},
+			{col: "manager_email", ddl: "TEXT NOT NULL DEFAULT ''"},
+			{col: "start_date", ddl: "TEXT NOT NULL DEFAULT ''"},
+			{col: "dna_version", ddl: "INTEGER NOT NULL DEFAULT 0"},
+			{col: "dna_status", ddl: "TEXT NOT NULL DEFAULT ''"},
+			{col: "dna_source_json", ddl: "TEXT NULL"},
+			{col: "requires_review", ddl: "INTEGER NOT NULL DEFAULT 0"},
+			{col: "checklist_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
+			{col: "original_checklist_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
+			{col: "deliverable_url", ddl: "TEXT NOT NULL DEFAULT ''"},
+			{col: "review_note", ddl: "TEXT NOT NULL DEFAULT ''"},
+			{col: "reviewed_by", ddl: "TEXT NOT NULL DEFAULT ''"},
+			{col: "is_container", ddl: "INTEGER NOT NULL DEFAULT 0"},
+			{col: "parent_task_id", ddl: "TEXT NOT NULL DEFAULT ''"},
+			{col: "parent_task_title", ddl: "TEXT NOT NULL DEFAULT ''"},
+			{col: "support_assignments_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
+			{col: "deadline_requests_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
+			{col: "blocked_reason", ddl: "TEXT NOT NULL DEFAULT ''"},
+			{col: "resolution_history_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
 		},
 		"decisions": {
 			{col: "offer", ddl: "INTEGER NOT NULL DEFAULT 0"},
@@ -196,6 +219,15 @@ func (s *Store) ensureSQLiteColumns(ctx context.Context) error {
 					return err
 				}
 			}
+		}
+	}
+	for _, idxDDL := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_projects_org_division ON projects (organization_id, division)`,
+		`CREATE INDEX IF NOT EXISTS idx_tasks_org_division ON tasks (organization_id, division)`,
+		`CREATE INDEX IF NOT EXISTS idx_tasks_org_parent ON tasks (organization_id, parent_task_id)`,
+	} {
+		if _, err := s.db.ExecContext(ctx, idxDDL); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -1,9 +1,11 @@
 package httpadapter
 
 import (
+	"encoding/json"
 	"net/http"
 
 	"github.com/Orang2-BU/pantara-back/internal/application/usecase"
+	"github.com/Orang2-BU/pantara-back/internal/domain/errs"
 	"github.com/Orang2-BU/pantara-back/internal/domain/task"
 	"github.com/Orang2-BU/pantara-back/internal/domain/workspace"
 	"github.com/go-chi/chi/v5"
@@ -54,20 +56,23 @@ func (h *taskHandlers) update(w http.ResponseWriter, r *http.Request) {
 	claims := mustClaims(r.Context())
 	id := chi.URLParam(r, "id")
 	var body struct {
-		ProjectID    *string        `json:"projectId"`
-		DepartmentID *string        `json:"departmentId"`
-		Title        *string        `json:"title"`
-		Description  *string        `json:"description"`
-		DueDate      *string        `json:"dueDate"`
-		DueTime      *string        `json:"dueTime"`
-		Priority     *task.Priority `json:"priority"`
-		Status       *task.Status   `json:"status"`
+		ProjectID      *string               `json:"projectId"`
+		DepartmentID   *string               `json:"departmentId"`
+		Title          *string               `json:"title"`
+		Description    *string               `json:"description"`
+		StartDate      *string               `json:"startDate"`
+		DueDate        *string               `json:"dueDate"`
+		DueTime        *string               `json:"dueTime"`
+		Priority       *task.Priority        `json:"priority"`
+		Status         *task.Status          `json:"status"`
+		RequiresReview *bool                 `json:"requiresReview"`
+		Checklist      *[]task.ChecklistItem `json:"checklist"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, r, err)
 		return
 	}
-	t, err := h.uc.UpdateTaskMetadata(r.Context(), claims, id, body.ProjectID, body.DepartmentID, body.Title, body.Description, body.DueDate, body.DueTime, body.Priority, body.Status)
+	t, err := h.uc.UpdateTaskMetadata(r.Context(), claims, id, body.ProjectID, body.DepartmentID, body.Title, body.Description, body.StartDate, body.DueDate, body.DueTime, body.Priority, body.Status, body.RequiresReview, body.Checklist)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -98,45 +103,71 @@ func (h *taskHandlers) flowStart(w http.ResponseWriter, r *http.Request) {
 func (h *taskHandlers) analyzeDNA(w http.ResponseWriter, r *http.Request) {
 	claims := mustClaims(r.Context())
 	id := chi.URLParam(r, "id")
-	t, err := h.uc.AnalyzeDNA(r.Context(), claims, id)
+	dna, err := h.uc.AnalyzeDNA(r.Context(), claims, id)
 	if err != nil {
 		writeError(w, r, err)
 		return
 	}
-	writeOK(w, map[string]any{"task": t})
+	writeOK(w, dna)
 }
 
 func (h *taskHandlers) confirmDNA(w http.ResponseWriter, r *http.Request) {
 	claims := mustClaims(r.Context())
 	id := chi.URLParam(r, "id")
-	var body task.TaskDNA
+	var body usecase.ConfirmDNAInput
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, r, err)
 		return
 	}
-	t, err := h.uc.ConfirmDNA(r.Context(), claims, id, body)
+	dna, err := h.uc.ConfirmDNA(r.Context(), claims, id, body)
 	if err != nil {
 		writeError(w, r, err)
 		return
 	}
-	writeOK(w, map[string]any{"task": t})
+	writeOK(w, dna)
 }
 
 func (h *taskHandlers) candidates(w http.ResponseWriter, r *http.Request) {
 	claims := mustClaims(r.Context())
 	id := chi.URLParam(r, "id")
 	preset := workspace.PresetID(r.URL.Query().Get("preset"))
-	t, ranked, weights, overrun, err := h.uc.RankCandidates(r.Context(), claims.OrganizationID, id, preset)
+	t, ranked, weights, overrun, usedPreset, err := h.uc.RankCandidates(r.Context(), claims, id, preset)
 	if err != nil {
 		writeError(w, r, err)
 		return
 	}
+	recID := "rec-" + id + "-" + string(usedPreset)
 	writeOK(w, map[string]any{
-		"task":       t,
-		"candidates": ranked.Candidates,
-		"filtered":   ranked.Filtered,
-		"weights":    weights,
-		"overrun":    overrun,
+		"schemaVersion":    1,
+		"recommendationId": recID,
+		"preset":           usedPreset,
+		"task":             t,
+		"candidates":       ranked.Candidates,
+		"filtered":         ranked.Filtered,
+		"weights":          weights,
+		"overrun":          overrun,
+		"explanations": map[string]any{
+			"status": "unavailable",
+			"items":  []any{},
+		},
+	})
+}
+
+func (h *taskHandlers) candidateExplanations(w http.ResponseWriter, r *http.Request) {
+	claims := mustClaims(r.Context())
+	id := chi.URLParam(r, "id")
+	recID := r.URL.Query().Get("recommendationId")
+	if _, _, err := h.uc.GetTask(r.Context(), claims, id); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, map[string]any{
+		"taskId":           id,
+		"recommendationId": recID,
+		"explanations": map[string]any{
+			"status": "unavailable",
+			"items":  []any{},
+		},
 	})
 }
 
@@ -150,7 +181,7 @@ func (h *taskHandlers) simulate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	sim, err := h.uc.Simulate(r.Context(), claims.OrganizationID, id, body.Assignments)
+	sim, err := h.uc.Simulate(r.Context(), claims, id, body.Assignments)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -329,10 +360,89 @@ func (h *taskHandlers) reviewChangeRequest(w http.ResponseWriter, r *http.Reques
 	writeOK(w, map[string]any{"task": t})
 }
 
+func (h *taskHandlers) executionData(w http.ResponseWriter, r *http.Request) {
+	claims := mustClaims(r.Context())
+	id := chi.URLParam(r, "id")
+	var raw map[string]json.RawMessage
+	if err := decodeJSON(w, r, &raw); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	patch := usecase.ExecutionDataPatch{}
+	for key, val := range raw {
+		switch key {
+		case "remainingHours":
+			var v float64
+			if err := json.Unmarshal(val, &v); err != nil {
+				writeError(w, r, errs.Validation("Sisa estimasi tidak valid."))
+				return
+			}
+			patch.RemainingHours = &v
+			patch.HasRemainingHours = true
+		case "resultNote":
+			var v string
+			if err := json.Unmarshal(val, &v); err != nil {
+				writeError(w, r, errs.Validation("Ringkasan hasil tidak valid."))
+				return
+			}
+			patch.ResultNote = &v
+			patch.HasResultNote = true
+		case "deliverableUrl":
+			var v string
+			if err := json.Unmarshal(val, &v); err != nil {
+				writeError(w, r, errs.Validation("Tautan hasil tidak valid."))
+				return
+			}
+			patch.DeliverableURL = &v
+			patch.HasDeliverableURL = true
+		case "checklist":
+			var v []task.ChecklistItem
+			if err := json.Unmarshal(val, &v); err != nil {
+				writeError(w, r, errs.Validation("Format checklist tidak valid."))
+				return
+			}
+			patch.Checklist = &v
+			patch.HasChecklist = true
+		default:
+			writeError(w, r, errs.Validation("Ada data di luar kewenangan pengerjaan."))
+			return
+		}
+	}
+	t, err := h.uc.UpdateExecutionData(r.Context(), claims, id, patch)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, map[string]any{"task": t})
+}
+
+func (h *taskHandlers) reviewWork(w http.ResponseWriter, r *http.Request) {
+	claims := mustClaims(r.Context())
+	id := chi.URLParam(r, "id")
+	var body struct {
+		Approve *bool  `json:"approve"`
+		Note    string `json:"note"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	if body.Approve == nil {
+		writeError(w, r, errs.Validation("Keputusan tinjauan tidak valid."))
+		return
+	}
+	t, err := h.uc.ReviewWork(r.Context(), claims, id, *body.Approve, body.Note)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, map[string]any{"task": t})
+}
+
 func (h *taskHandlers) batchPreview(w http.ResponseWriter, r *http.Request) {
 	claims := mustClaims(r.Context())
 	preset := workspace.PresetID(r.URL.Query().Get("preset"))
-	pairs, err := h.uc.BatchPreview(r.Context(), claims.OrganizationID, preset)
+	pairs, err := h.uc.BatchPreview(r.Context(), claims, preset)
 	if err != nil {
 		writeError(w, r, err)
 		return

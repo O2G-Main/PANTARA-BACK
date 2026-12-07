@@ -138,7 +138,11 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	return decodeJSONLimit(w, r, dst, maxJSONBodyBytes)
+}
+
+func decodeJSONLimit(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(dst); err != nil {
 		if errors.Is(err, io.EOF) {
@@ -146,7 +150,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 		}
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			return errs.Validation("Ukuran data melebihi batas maksimal 1 MB.")
+			return errs.Validation("Ukuran data melebihi batas maksimal.")
 		}
 		return errs.Validation("Format JSON tidak valid.")
 	}

@@ -122,4 +122,12 @@ func TestUpgradeExistingArunikaSeed(t *testing.T) {
 	if err != nil || t128.CompletedAt == "" || t128.QualityScore == nil || *t128.QualityScore != 80 {
 		t.Fatalf("expected TGS-0128 completedAt & qualityScore restored: got=%+v err=%v", t128, err)
 	}
+	mgrs, err := HRRepo{Store: s}.ListDivisionManagers(ctx, seeddata.ArunikaOrgID)
+	if err != nil || len(mgrs) == 0 {
+		t.Fatalf("expected default division_managers restored: got=%+v err=%v", mgrs, err)
+	}
+	klinikProj, err := ProjectRepo{Store: s}.Get(ctx, seeddata.ArunikaOrgID, "klinik")
+	if err != nil || klinikProj.Division == "" {
+		t.Fatalf("expected default project division restored: got=%+v err=%v", klinikProj, err)
+	}
 }

@@ -281,6 +281,7 @@ func SeedArunika(ctx context.Context, deps SeedDeps, opts SeedOptions) (bool, er
 		memberDivByID := make(map[string]string, len(ds.Members))
 		memberTypeByID := make(map[string]member.EmploymentType, len(ds.Members))
 		divSeen := make(map[string]bool)
+		teamSeen := make(map[string]workspace.OrganizationTeam)
 		for _, m := range ds.Members {
 			m.OrganizationID = ArunikaOrgID
 			if m.Initials == "" {
@@ -296,9 +297,18 @@ func SeedArunika(ctx context.Context, deps SeedDeps, opts SeedOptions) (bool, er
 				m.UserID = hanaUser.ID
 				m.Email = hanaUser.Email
 			}
+			if strings.TrimSpace(m.Division) == "" && strings.TrimSpace(m.Team) == "" {
+				if p, ok := defaultMemberPlacement[m.ID]; ok {
+					m.Division = p.division
+					m.Team = p.team
+				}
+			}
 			if div := strings.TrimSpace(m.Division); div != "" {
 				memberDivByID[m.ID] = div
 				divSeen[div] = true
+				if team := strings.TrimSpace(m.Team); team != "" {
+					teamSeen[div+"::"+team] = workspace.OrganizationTeam{Division: div, Name: team}
+				}
 			}
 			if !m.Access.IsValid() {
 				m.Access = auth.RoleMember
@@ -333,11 +343,34 @@ func SeedArunika(ctx context.Context, deps SeedDeps, opts SeedOptions) (bool, er
 			}
 		}
 
+		if deps.HR != nil {
+			for div := range divSeen {
+				if err := deps.HR.CreateDivision(txCtx, ArunikaOrgID, div); err != nil {
+					return err
+				}
+			}
+			for _, tm := range teamSeen {
+				if err := deps.HR.SaveTeam(txCtx, ArunikaOrgID, tm.Division, tm.Name, "", now); err != nil {
+					return err
+				}
+			}
+			for _, sc := range defaultDivisionManagers {
+				if divSeen[sc.division] {
+					if err := deps.HR.SaveDivisionManager(txCtx, ArunikaOrgID, sc.division, sc.email, now); err != nil {
+						return err
+					}
+				}
+			}
+		}
+
 		maxTaskSeq := 142
 		maxDecSeq := 39
 
 		for _, p := range ds.Projects {
 			p.OrganizationID = ArunikaOrgID
+			if strings.TrimSpace(p.Division) == "" {
+				p.Division = "Teknis"
+			}
 			p.DueDate = shiftDate(p.DueDate)
 			p.CreatedAt = now
 			p.UpdatedAt = now
@@ -579,6 +612,8 @@ func UpgradeArunikaIfPresent(ctx context.Context, deps SeedDeps) (bool, error) {
 		}
 		memberDivByID := make(map[string]string, len(existingMembers))
 		memberTypeByID := make(map[string]member.EmploymentType, len(existingMembers))
+		teamSeen := make(map[string]workspace.OrganizationTeam)
+		divSeen := make(map[string]bool)
 		existingDepts := make(map[string]bool)
 		if deps.Hub != nil {
 			if depts, dErr := deps.Hub.ListDepartments(txCtx, ArunikaOrgID); dErr == nil {
@@ -588,8 +623,20 @@ func UpgradeArunikaIfPresent(ctx context.Context, deps SeedDeps) (bool, error) {
 			}
 		}
 		for _, m := range existingMembers {
+			dirty := false
+			if strings.TrimSpace(m.Division) == "" && strings.TrimSpace(m.Team) == "" {
+				if p, ok := defaultMemberPlacement[m.ID]; ok {
+					m.Division = p.division
+					m.Team = p.team
+					dirty = true
+				}
+			}
 			if div := strings.TrimSpace(m.Division); div != "" {
 				memberDivByID[m.ID] = div
+				divSeen[div] = true
+				if team := strings.TrimSpace(m.Team); team != "" {
+					teamSeen[div+"::"+team] = workspace.OrganizationTeam{Division: div, Name: team}
+				}
 				if deps.Hub != nil && !existingDepts[strings.ToLower(div)] {
 					_ = deps.Hub.UpsertDepartment(txCtx, workspace.Department{
 						ID:             deptID(div),
@@ -607,30 +654,28 @@ func UpgradeArunikaIfPresent(ctx context.Context, deps SeedDeps) (bool, error) {
 				memberTypeByID[m.ID] = member.EmploymentEmployee
 			}
 			sm, ok := seedMembersByID[m.ID]
-			if !ok {
-				continue
-			}
-			dirty := false
-			if sm.EmploymentType == member.EmploymentFreelancer && m.EmploymentType != member.EmploymentFreelancer {
-				m.EmploymentType = member.EmploymentFreelancer
-				memberTypeByID[m.ID] = member.EmploymentFreelancer
-				dirty = true
-			}
-			if m.ID == "hana" && m.UserID == "" {
-				m.UserID = "usr-member-hana"
-				dirty = true
-			}
-			if m.ID == "fikri" && len(m.LeaveRequests) == 0 && len(sm.LeaveRequests) > 0 {
-				reqs := make([]member.LeaveRequest, len(sm.LeaveRequests))
-				for i, lr := range sm.LeaveRequests {
-					lr.MemberID = m.ID
-					lr.Start = shiftDate(lr.Start)
-					lr.End = shiftDate(lr.End)
-					lr.RequestedAt = shiftTimestamp(lr.RequestedAt)
-					reqs[i] = lr
+			if ok {
+				if sm.EmploymentType == member.EmploymentFreelancer && m.EmploymentType != member.EmploymentFreelancer {
+					m.EmploymentType = member.EmploymentFreelancer
+					memberTypeByID[m.ID] = member.EmploymentFreelancer
+					dirty = true
 				}
-				m.LeaveRequests = reqs
-				dirty = true
+				if m.ID == "hana" && m.UserID == "" {
+					m.UserID = "usr-member-hana"
+					dirty = true
+				}
+				if m.ID == "fikri" && len(m.LeaveRequests) == 0 && len(sm.LeaveRequests) > 0 {
+					reqs := make([]member.LeaveRequest, len(sm.LeaveRequests))
+					for i, lr := range sm.LeaveRequests {
+						lr.MemberID = m.ID
+						lr.Start = shiftDate(lr.Start)
+						lr.End = shiftDate(lr.End)
+						lr.RequestedAt = shiftTimestamp(lr.RequestedAt)
+						reqs[i] = lr
+					}
+					m.LeaveRequests = reqs
+					dirty = true
+				}
 			}
 			if dirty {
 				m.UpdatedAt = now
@@ -638,6 +683,42 @@ func UpgradeArunikaIfPresent(ctx context.Context, deps SeedDeps) (bool, error) {
 					return err
 				}
 				changed = true
+			}
+		}
+
+		if deps.HR != nil {
+			for div := range divSeen {
+				if err := deps.HR.CreateDivision(txCtx, ArunikaOrgID, div); err != nil {
+					return err
+				}
+			}
+			for _, tm := range teamSeen {
+				if err := deps.HR.SaveTeam(txCtx, ArunikaOrgID, tm.Division, tm.Name, "", now); err != nil {
+					return err
+				}
+			}
+			if mgrs, err := deps.HR.ListDivisionManagers(txCtx, ArunikaOrgID); err == nil && len(mgrs) == 0 {
+				for _, sc := range defaultDivisionManagers {
+					if divSeen[sc.division] {
+						if err := deps.HR.SaveDivisionManager(txCtx, ArunikaOrgID, sc.division, sc.email, now); err != nil {
+							return err
+						}
+						changed = true
+					}
+				}
+			}
+		}
+
+		if existingProjects, pErr := deps.Projects.List(txCtx, ArunikaOrgID, true); pErr == nil {
+			for _, p := range existingProjects {
+				if strings.TrimSpace(p.Division) == "" && defaultSeedProjects[p.ID] {
+					p.Division = "Teknis"
+					p.UpdatedAt = now
+					if err := deps.Projects.Update(txCtx, p); err != nil {
+						return err
+					}
+					changed = true
+				}
 			}
 		}
 
@@ -713,6 +794,42 @@ func UpgradeArunikaIfPresent(ctx context.Context, deps SeedDeps) (bool, error) {
 	return changed, nil
 }
 
+var defaultMemberPlacement = map[string]struct{ division, team string }{
+	"ayu":       {division: "Teknis", team: "Backend"},
+	"bima":      {division: "Teknis", team: "Backend"},
+	"dimas":     {division: "Teknis", team: "Backend"},
+	"teguh":     {division: "Teknis", team: "Backend"},
+	"yoga":      {division: "Teknis", team: "Backend"},
+	"rizky":     {division: "Teknis", team: "Backend"},
+	"bayu":      {division: "Teknis", team: "Backend"},
+	"citra":     {division: "Teknis", team: "Frontend"},
+	"putri":     {division: "Teknis", team: "Frontend"},
+	"dewi":      {division: "Teknis", team: "Frontend"},
+	"fikri":     {division: "Teknis", team: "Frontend"},
+	"andre":     {division: "Teknis", team: "Mobile"},
+	"salsabila": {division: "Teknis", team: "Mobile"},
+	"nadia":     {division: "Desain", team: "Produk"},
+	"hana":      {division: "Desain", team: "Produk"},
+	"rafi":      {division: "Mutu", team: "Penjaminan mutu"},
+	"gita":      {division: "Mutu", team: "Penjaminan mutu"},
+	"fajar":     {division: "Operasi", team: "Infrastruktur"},
+	"irfan":     {division: "Operasi", team: "Analisis & dokumentasi"},
+	"wulan":     {division: "Operasi", team: "Analisis & dokumentasi"},
+}
+
+var defaultDivisionManagers = []struct{ division, email string }{
+	{division: "Teknis", email: "manajer@pantara.id"},
+	{division: "Operasi", email: "krisna@pantara.id"},
+}
+
+var defaultSeedProjects = map[string]bool{
+	"klinik":   true,
+	"koperasi": true,
+	"smk":      true,
+	"batik":    true,
+	"internal": true,
+}
+
 func deptID(name string) string {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
@@ -721,7 +838,7 @@ func deptID(name string) string {
 	return "div-" + strings.ReplaceAll(url.PathEscape(trimmed), "+", "%2B")
 }
 
-func inferDeptFromAssignments(asgns []task.Assignment, divByMember map[string]string) string {
+func inferDivisionFromAssignments(asgns []task.Assignment, divByMember map[string]string) string {
 	if len(asgns) == 0 {
 		return ""
 	}
@@ -737,7 +854,7 @@ func inferDeptFromAssignments(asgns []task.Assignment, divByMember map[string]st
 			return ""
 		}
 	}
-	return deptID(unique)
+	return unique
 }
 
 func hasFreelancerAssignee(asgns []task.Assignment, types map[string]member.EmploymentType) bool {
@@ -751,9 +868,40 @@ func hasFreelancerAssignee(asgns []task.Assignment, types map[string]member.Empl
 
 func applyTaskDefaults(t *task.Task, divByMember map[string]string, types map[string]member.EmploymentType) bool {
 	dirty := false
-	if t.DepartmentID == "" {
-		if inferred := inferDeptFromAssignments(t.Assignments, divByMember); inferred != "" {
-			t.DepartmentID = inferred
+	if strings.TrimSpace(t.Division) == "" {
+		inferredDiv := inferDivisionFromAssignments(t.Assignments, divByMember)
+		if inferredDiv == "" && strings.HasPrefix(t.DepartmentID, "div-") {
+			if unesc, err := url.PathUnescape(strings.TrimPrefix(t.DepartmentID, "div-")); err == nil && strings.TrimSpace(unesc) != "" {
+				inferredDiv = strings.TrimSpace(unesc)
+			}
+		}
+		if inferredDiv == "" && !t.IsContainer && defaultSeedProjects[t.ProjectID] {
+			if t.ID == "TGS-0144" {
+				inferredDiv = "Mutu"
+			} else {
+				inferredDiv = "Teknis"
+			}
+		}
+		if inferredDiv != "" {
+			t.Division = inferredDiv
+			dirty = true
+		}
+	}
+	if t.DepartmentID == "" && strings.TrimSpace(t.Division) != "" {
+		t.DepartmentID = deptID(t.Division)
+		dirty = true
+	}
+	if t.DNA != nil {
+		if t.DNAVersion == 0 {
+			t.DNAVersion = 1
+			dirty = true
+		}
+		if t.DNAStatus == "" {
+			if t.DNA.Confirmed {
+				t.DNAStatus = "confirmed"
+			} else {
+				t.DNAStatus = "proposal"
+			}
 			dirty = true
 		}
 	}
@@ -807,4 +955,3 @@ func parseCodeNum(id, prefix string) int {
 	}
 	return n
 }
-

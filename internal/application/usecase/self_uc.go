@@ -321,6 +321,9 @@ func (uc *SelfUseCase) UpdateProgress(ctx context.Context, claims auth.Claims, t
 		if !assigned {
 			return errs.Forbidden("Tugas ini tidak ditugaskan kepadamu.")
 		}
+		if t.IsContainer || t.WorkStage == task.WorkStageReview {
+			return errs.Conflict("Hasil sedang menunggu persetujuan manager.")
+		}
 		if t.Status != task.StatusRunning && t.Status != task.StatusWaiting {
 			return errs.Validation("Status tugas saat ini tidak bisa diperbarui progresnya.")
 		}
@@ -328,21 +331,37 @@ func (uc *SelfUseCase) UpdateProgress(ctx context.Context, claims auth.Claims, t
 			if actualHours == nil || *actualHours <= 0 {
 				return errs.Validation("Isi jam aktual lebih dari 0 saat menandai selesai.")
 			}
-			t.Status = task.StatusDone
+			for _, item := range t.Checklist {
+				if !item.Done {
+					return errs.Validation("Selesaikan checklist melalui detail tugas terlebih dahulu.")
+				}
+			}
 			t.Proposal = false
-			t.WorkStage = task.WorkStageDone
 			t.ActualHours = actualHours
-			t.CompletedAt = uc.todayString()
-			t.RemainingHours = 0
-			t.Activity = append(t.Activity, task.ActivityEntry{
-				ID:    uuid.NewString(),
-				Actor: claims.Name,
-				Text:  "Selesai",
-				At:    now.Format(time.RFC3339),
-			})
+			if t.RequiresReview {
+				t.Status = task.StatusRunning
+				t.WorkStage = task.WorkStageReview
+				t.Activity = append(t.Activity, task.ActivityEntry{
+					ID:    uuid.NewString(),
+					Actor: claims.Name,
+					Text:  "Menunggu tinjauan Manager",
+					At:    now.Format(time.RFC3339),
+				})
+			} else {
+				t.Status = task.StatusDone
+				t.WorkStage = task.WorkStageDone
+				t.CompletedAt = uc.todayString()
+				t.RemainingHours = 0
+				t.Activity = append(t.Activity, task.ActivityEntry{
+					ID:    uuid.NewString(),
+					Actor: claims.Name,
+					Text:  "Selesai",
+					At:    now.Format(time.RFC3339),
+				})
+			}
 		} else if remainingHours != nil {
-			if *remainingHours < 0 || *remainingHours > 60 {
-				return errs.Validation("Sisa jam harus antara 0 dan 60.")
+			if *remainingHours < 0 || *remainingHours > 10000 {
+				return errs.Validation("Sisa jam harus antara 0 dan 10000.")
 			}
 			t.Status = task.StatusRunning
 			t.Proposal = false
@@ -354,6 +373,11 @@ func (uc *SelfUseCase) UpdateProgress(ctx context.Context, claims auth.Claims, t
 		t.UpdatedAt = now
 		if err := uc.tasks.Update(txCtx, t); err != nil {
 			return err
+		}
+		if t.Status == task.StatusDone && t.ParentTaskID != "" {
+			if err := aggregateParentContainer(txCtx, uc.tasks, claims.OrganizationID, t.ParentTaskID, uc.todayString(), now); err != nil {
+				return err
+			}
 		}
 		updated = t
 		return nil

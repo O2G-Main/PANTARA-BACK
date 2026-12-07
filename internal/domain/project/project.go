@@ -6,6 +6,8 @@ import "time"
 type Project struct {
 	ID             string    `json:"id"`
 	OrganizationID string    `json:"organizationId,omitempty"`
+	Division       string    `json:"division,omitempty"`
+	Kind           string    `json:"kind,omitempty"`
 	Name           string    `json:"name"`
 	Client         string    `json:"client"`
 	DueDate        string    `json:"dueDate"`

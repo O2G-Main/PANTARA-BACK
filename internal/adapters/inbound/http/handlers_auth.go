@@ -13,6 +13,10 @@ type authHandlers struct {
 	cookies cookieConfig
 }
 
+func (h *authHandlers) csrf(w http.ResponseWriter, r *http.Request) {
+	writeOK(w, map[string]string{"csrfToken": ""})
+}
+
 func (h *authHandlers) register(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		OrgName  string `json:"orgName"`

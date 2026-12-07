@@ -62,6 +62,43 @@ func (h *hrHandlers) renameDivision(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{"division": newName})
 }
 
+func (h *hrHandlers) setDivisionManager(w http.ResponseWriter, r *http.Request) {
+	claims := mustClaims(r.Context())
+	var body struct {
+		Division     string `json:"division"`
+		ManagerEmail string `json:"managerEmail"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	scope, err := h.uc.SetDivisionManager(r.Context(), claims, body.Division, body.ManagerEmail)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, map[string]any{"scope": scope})
+}
+
+func (h *hrHandlers) saveTeam(w http.ResponseWriter, r *http.Request) {
+	claims := mustClaims(r.Context())
+	var body struct {
+		Division string `json:"division"`
+		Name     string `json:"name"`
+		Previous string `json:"previous"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	team, err := h.uc.SaveTeam(r.Context(), claims, body.Division, body.Name, body.Previous)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeOK(w, map[string]any{"team": team})
+}
+
 func (h *hrHandlers) placeMembers(w http.ResponseWriter, r *http.Request) {
 	claims := mustClaims(r.Context())
 	var body struct {

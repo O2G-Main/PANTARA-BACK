@@ -120,15 +120,17 @@ func (h *catalogHandlers) getProject(w http.ResponseWriter, r *http.Request) {
 func (h *catalogHandlers) createProject(w http.ResponseWriter, r *http.Request) {
 	claims := mustClaims(r.Context())
 	var body struct {
-		Name    string `json:"name"`
-		Client  string `json:"client"`
-		DueDate string `json:"dueDate"`
+		Name     string `json:"name"`
+		Client   string `json:"client"`
+		DueDate  string `json:"dueDate"`
+		Division string `json:"division"`
+		Kind     string `json:"kind"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, r, err)
 		return
 	}
-	p, err := h.uc.CreateProject(r.Context(), claims.OrganizationID, body.Name, body.Client, body.DueDate)
+	p, err := h.uc.CreateProject(r.Context(), claims, body.Name, body.Client, body.DueDate, body.Division, body.Kind)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -140,15 +142,17 @@ func (h *catalogHandlers) updateProject(w http.ResponseWriter, r *http.Request) 
 	claims := mustClaims(r.Context())
 	id := chi.URLParam(r, "id")
 	var body struct {
-		Name    string `json:"name"`
-		Client  string `json:"client"`
-		DueDate string `json:"dueDate"`
+		Name     string `json:"name"`
+		Client   string `json:"client"`
+		DueDate  string `json:"dueDate"`
+		Division string `json:"division"`
+		Kind     string `json:"kind"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		writeError(w, r, err)
 		return
 	}
-	p, err := h.uc.UpdateProject(r.Context(), claims.OrganizationID, id, body.Name, body.Client, body.DueDate)
+	p, err := h.uc.UpdateProject(r.Context(), claims, id, body.Name, body.Client, body.DueDate, body.Division, body.Kind)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -159,7 +163,7 @@ func (h *catalogHandlers) updateProject(w http.ResponseWriter, r *http.Request) 
 func (h *catalogHandlers) deleteProject(w http.ResponseWriter, r *http.Request) {
 	claims := mustClaims(r.Context())
 	id := chi.URLParam(r, "id")
-	if err := h.uc.DeleteProject(r.Context(), claims.OrganizationID, id); err != nil {
+	if err := h.uc.DeleteProject(r.Context(), claims, id); err != nil {
 		writeError(w, r, err)
 		return
 	}

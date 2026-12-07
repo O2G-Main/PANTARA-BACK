@@ -167,8 +167,139 @@ func (uc *HRUseCase) RenameDivision(ctx context.Context, orgID, oldName, newName
 	return newName, nil
 }
 
+// SetDivisionManager assigns or unassigns the unique manager email responsible for a division.
+func (uc *HRUseCase) SetDivisionManager(ctx context.Context, claims auth.Claims, division, managerEmail string) (workspace.TeamManagement, error) {
+	if !claims.Role.IsHR() && claims.Role != auth.RoleAdmin {
+		return workspace.TeamManagement{}, errs.Forbidden("Hanya HR mengatur Manager divisi.")
+	}
+	division = strings.TrimSpace(division)
+	managerEmail = strings.ToLower(strings.TrimSpace(managerEmail))
+	if division == "" {
+		return workspace.TeamManagement{}, errs.Validation("Pilih divisi yang valid.")
+	}
+	divs, err := uc.hr.ListDivisions(ctx, claims.OrganizationID)
+	if err != nil {
+		return workspace.TeamManagement{}, err
+	}
+	foundDiv := ""
+	for _, d := range divs {
+		if strings.EqualFold(strings.TrimSpace(d), division) {
+			foundDiv = d
+			break
+		}
+	}
+	if foundDiv == "" {
+		return workspace.TeamManagement{}, errs.NotFound("Divisi tidak ditemukan.")
+	}
+
+	if managerEmail != "" {
+		users, err := uc.auth.ListUsersByOrg(ctx, claims.OrganizationID)
+		if err != nil {
+			return workspace.TeamManagement{}, err
+		}
+		var validManager bool
+		for _, u := range users {
+			if u.IsActive && strings.EqualFold(strings.TrimSpace(u.Email), managerEmail) && u.Role.CanManage() {
+				validManager = true
+				break
+			}
+		}
+		if !validManager {
+			return workspace.TeamManagement{}, errs.Validation("Pilih Manager aktif dalam ruang kerja yang sama.")
+		}
+		scopes, err := uc.hr.ListDivisionManagers(ctx, claims.OrganizationID)
+		if err != nil {
+			return workspace.TeamManagement{}, err
+		}
+		for _, sc := range scopes {
+			if !strings.EqualFold(sc.Division, foundDiv) && strings.EqualFold(strings.TrimSpace(sc.ManagerEmail), managerEmail) {
+				return workspace.TeamManagement{}, errs.Conflict("Manager sudah memegang divisi lain. Lepaskan divisi sebelumnya terlebih dahulu.")
+			}
+		}
+	}
+
+	now := uc.clock.Now().UTC()
+	if err := uc.hr.SaveDivisionManager(ctx, claims.OrganizationID, foundDiv, managerEmail, now); err != nil {
+		return workspace.TeamManagement{}, err
+	}
+	uc.publish(ctx, claims.OrganizationID, "hr_updated")
+	return workspace.TeamManagement{Division: foundDiv, ManagerEmail: managerEmail}, nil
+}
+
+// SaveTeam creates or renames a team inside a division (HR for any division, Manager strictly within managed division).
+func (uc *HRUseCase) SaveTeam(ctx context.Context, claims auth.Claims, division, name, previous string) (workspace.OrganizationTeam, error) {
+	if !claims.Role.IsHR() && !claims.Role.CanManage() {
+		return workspace.OrganizationTeam{}, errs.Forbidden("Tidak diizinkan mengelola susunan tim.")
+	}
+	division = strings.TrimSpace(division)
+	name = strings.TrimSpace(name)
+	previous = strings.TrimSpace(previous)
+	if division == "" {
+		return workspace.OrganizationTeam{}, errs.Validation("Pilih divisi yang valid.")
+	}
+	if len([]rune(name)) == 0 || len([]rune(name)) > 100 {
+		return workspace.OrganizationTeam{}, errs.Validation("Isi nama tim, maksimal 100 karakter.")
+	}
+	if div, enforced, err := resolveManagerDivisionScope(ctx, uc.hr, claims); err != nil {
+		return workspace.OrganizationTeam{}, err
+	} else if enforced {
+		if div == "" {
+			return workspace.OrganizationTeam{}, errs.Forbidden("HR belum menetapkan divisi Anda.")
+		}
+		if !strings.EqualFold(div, division) {
+			return workspace.OrganizationTeam{}, errs.Forbidden("Tim harus berada dalam divisi Anda.")
+		}
+		division = div
+	}
+
+	divs, err := uc.hr.ListDivisions(ctx, claims.OrganizationID)
+	if err != nil {
+		return workspace.OrganizationTeam{}, err
+	}
+	foundDiv := ""
+	for _, d := range divs {
+		if strings.EqualFold(strings.TrimSpace(d), division) {
+			foundDiv = d
+			break
+		}
+	}
+	if foundDiv == "" {
+		return workspace.OrganizationTeam{}, errs.NotFound("Divisi tidak ditemukan.")
+	}
+
+	teams, err := uc.hr.ListTeams(ctx, claims.OrganizationID)
+	if err != nil {
+		return workspace.OrganizationTeam{}, err
+	}
+	foundPrev := false
+	for _, t := range teams {
+		if !strings.EqualFold(t.Division, foundDiv) {
+			continue
+		}
+		if previous != "" && t.Name == previous {
+			foundPrev = true
+			continue
+		}
+		if strings.EqualFold(t.Name, name) {
+			return workspace.OrganizationTeam{}, errs.Conflict("Nama tim sudah digunakan dalam divisi ini.")
+		}
+	}
+	if previous != "" && !foundPrev {
+		return workspace.OrganizationTeam{}, errs.NotFound("Tim tidak ditemukan.")
+	}
+
+	if err := uc.hr.SaveTeam(ctx, claims.OrganizationID, foundDiv, name, previous, uc.clock.Now().UTC()); err != nil {
+		return workspace.OrganizationTeam{}, err
+	}
+	uc.publish(ctx, claims.OrganizationID, "hr_updated")
+	return workspace.OrganizationTeam{Division: foundDiv, Name: name}, nil
+}
+
 // PlaceMembers assigns one or more organization members to a division and optional team.
 func (uc *HRUseCase) PlaceMembers(ctx context.Context, claims auth.Claims, memberIDs []string, division string, team *string) ([]member.Member, error) {
+	if !claims.Role.IsHR() && !claims.Role.CanManage() {
+		return nil, errs.Forbidden("Tidak diizinkan menempatkan anggota.")
+	}
 	division = strings.TrimSpace(division)
 	if division == "" {
 		return nil, errs.Validation("Divisi tujuan wajib dipilih.")
@@ -208,18 +339,57 @@ func (uc *HRUseCase) PlaceMembers(ctx context.Context, claims auth.Claims, membe
 	if err != nil {
 		return nil, err
 	}
-	known := make(map[string]bool, len(all))
+	byID := make(map[string]member.Member, len(all))
 	for _, m := range all {
-		known[m.ID] = true
+		byID[m.ID] = m
 	}
-	for _, id := range cleanIDs {
-		if !known[id] {
-			return nil, errs.NotFound("Anggota tidak ditemukan: " + id)
+
+	if div, enforced, err := resolveManagerDivisionScope(ctx, uc.hr, claims); err != nil {
+		return nil, err
+	} else if enforced {
+		if div == "" {
+			return nil, errs.Forbidden("HR belum menetapkan divisi Anda.")
+		}
+		if !strings.EqualFold(division, div) || cleanTeam == nil || *cleanTeam == "" {
+			return nil, errs.Forbidden("Anggota dan tim tujuan harus berada dalam divisi Anda.")
+		}
+		teams, err := uc.hr.ListTeams(ctx, claims.OrganizationID)
+		if err != nil {
+			return nil, err
+		}
+		teamOK := false
+		for _, t := range teams {
+			if strings.EqualFold(t.Division, div) && t.Name == *cleanTeam {
+				teamOK = true
+				break
+			}
+		}
+		if !teamOK {
+			return nil, errs.Validation("Tim tujuan tidak ditemukan dalam divisi Anda.")
+		}
+		for _, id := range cleanIDs {
+			m, ok := byID[id]
+			if !ok {
+				return nil, errs.NotFound("Anggota tidak ditemukan: " + id)
+			}
+			if m.Access != auth.RoleMember || !memberInDivision(m, div) {
+				return nil, errs.Forbidden("Anggota dan tim tujuan harus berada dalam divisi Anda.")
+			}
+		}
+		division = div
+	} else {
+		for _, id := range cleanIDs {
+			if _, ok := byID[id]; !ok {
+				return nil, errs.NotFound("Anggota tidak ditemukan: " + id)
+			}
 		}
 	}
 
 	if err := uc.hr.PlaceMembers(ctx, claims.OrganizationID, cleanIDs, division, cleanTeam); err != nil {
 		return nil, err
+	}
+	if cleanTeam != nil && *cleanTeam != "" {
+		_ = uc.hr.SaveTeam(ctx, claims.OrganizationID, division, *cleanTeam, "", uc.clock.Now().UTC())
 	}
 	uc.publish(ctx, claims.OrganizationID, "hr_updated")
 	return uc.members.List(ctx, claims.OrganizationID, p.ID, true)

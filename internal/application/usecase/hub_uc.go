@@ -146,7 +146,7 @@ func (uc *HubUseCase) ListDirectory(ctx context.Context, orgID string) ([]worksp
 	}
 	seen := make(map[string]workspace.DirectoryEntry, len(members)+len(users))
 	for _, m := range members {
-		email := canonicalHubEmail(m.Email)
+		email := strings.ToLower(strings.TrimSpace(m.Email))
 		if email == "" {
 			continue
 		}
@@ -161,7 +161,10 @@ func (uc *HubUseCase) ListDirectory(ctx context.Context, orgID string) ([]worksp
 		if !u.IsActive {
 			continue
 		}
-		email := canonicalHubEmail(u.Email)
+		email := strings.ToLower(strings.TrimSpace(u.Email))
+		if email == "" {
+			continue
+		}
 		if _, ok := seen[email]; !ok {
 			seen[email] = workspace.DirectoryEntry{
 				Email:    email,

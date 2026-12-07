@@ -23,6 +23,8 @@ type RouterDeps struct {
 	ReportNotifUC      *usecase.ReportAndNotifUseCase
 	HRUC               *usecase.HRUseCase
 	HubUC              *usecase.HubUseCase
+	CanvasUC           *usecase.CanvasUseCase
+	ResolutionUC       *usecase.ResolutionUseCase
 	EventBus           port.EventBus
 	Security           port.SecurityStore
 	HealthCheck        func(ctx context.Context) error
@@ -46,7 +48,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   deps.CORSAllowedOrigins,
 		AllowedMethods:   []string{"GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-Request-Id"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRFToken", "X-Request-Id"},
 		ExposedHeaders:   []string{"X-Request-Id"},
 		AllowCredentials: true,
 		MaxAge:           300,
@@ -77,10 +79,13 @@ func NewRouter(deps RouterDeps) http.Handler {
 	nh := &analyticsHandlers{uc: deps.ReportNotifUC, bus: deps.EventBus}
 	hh := &hrHandlers{uc: deps.HRUC}
 	hubh := &hubHandlers{uc: deps.HubUC}
+	canh := &canvasHandlers{uc: deps.CanvasUC}
+	resh := &resolutionHandlers{uc: deps.ResolutionUC}
 
 	r.Route("/api/v1", func(api chi.Router) {
 		// Public auth endpoints (tight brute-force rate limit on login/register/reset/invite)
 		api.Group(func(pub chi.Router) {
+			pub.Get("/auth/csrf", ah.csrf)
 			pub.With(authRateLimit(deps.Security, 30, time.Minute)).Post("/auth/register", ah.register)
 			pub.With(authRateLimit(deps.Security, 30, time.Minute)).Post("/auth/login", ah.login)
 			pub.With(authRateLimit(deps.Security, 20, time.Minute)).Post("/auth/forgot-password", ah.forgotPassword)
@@ -109,9 +114,18 @@ func NewRouter(deps RouterDeps) http.Handler {
 			authed.Get("/competencies", ch.listCompetencies)
 			authed.Get("/projects", ch.listProjects)
 			authed.Get("/projects/{id}", ch.getProject)
+			authed.Get("/projects/{id}/canvas", canh.get)
+			authed.Put("/projects/{id}/canvas", canh.save)
 			authed.Get("/tasks/{id}", th.get) // role=anggota restricted to own assigned/@mentioned tasks inside GetTask
 			authed.Patch("/tasks/{id}/workflow", th.workflow)
+			authed.Patch("/tasks/{id}/execution-data", th.executionData)
+			authed.Post("/tasks/{id}/support-complete", resh.supportComplete)
 			authed.Post("/tasks/{id}/comments", th.addComment)
+			authed.Get("/resolutions", resh.list)
+			authed.With(requireManager).Post("/resolutions/preview", resh.preview)
+			authed.With(requireManager).Post("/resolutions", resh.save)
+			authed.With(requireManager).Post("/resolutions/{id}/explanation", resh.explain)
+			authed.Post("/resolutions/{id}/{kind}", resh.operate)
 			authed.Get("/hub", hubh.overview)
 			authed.Get("/notifications", nh.listNotifications)
 			authed.Post("/notifications/read-all", nh.markAllNotificationsRead)
@@ -138,6 +152,8 @@ func NewRouter(deps RouterDeps) http.Handler {
 				mhr.Post("/members", ch.createMember)
 				mhr.Post("/members/{id}/invite-resend", ch.resendInvite)
 				mhr.Patch("/members/{id}", ch.updateMember)
+				mhr.Post("/teams", hh.saveTeam)
+				mhr.Post("/teams/members", hh.placeMembers)
 				mhr.Get("/tasks", th.list)
 				mhr.Get("/hr/performance-config", hh.getPerformanceConfig)
 				mhr.Get("/hr/performance-reviews", hh.listPerformanceReviews)
@@ -179,6 +195,8 @@ func NewRouter(deps RouterDeps) http.Handler {
 				mgr.Post("/tasks/{id}/analyze-dna", th.analyzeDNA)
 				mgr.Put("/tasks/{id}/confirm-dna", th.confirmDNA)
 				mgr.Get("/tasks/{id}/candidates", th.candidates)
+				mgr.Get("/tasks/{id}/candidates/explanations", th.candidateExplanations)
+				mgr.Post("/tasks/{id}/review-work", th.reviewWork)
 				mgr.Post("/tasks/{id}/simulate", th.simulate)
 				mgr.Post("/tasks/{id}/assign", th.assign)
 				mgr.Post("/tasks/{id}/reject", th.reject)
@@ -211,6 +229,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 				hrOnly.Get("/hr/divisions", hh.listDivisions)
 				hrOnly.Post("/hr/divisions", hh.createDivision)
 				hrOnly.Patch("/hr/divisions/{name}", hh.renameDivision)
+				hrOnly.Put("/hr/division-managers", hh.setDivisionManager)
 				hrOnly.Post("/hr/members/place", hh.placeMembers)
 				hrOnly.Get("/hr/settings", hh.getSettings)
 				hrOnly.Put("/hr/settings", hh.updateSettings)

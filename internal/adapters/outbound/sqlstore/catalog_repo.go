@@ -407,7 +407,7 @@ func (r MemberRepo) SetAccess(ctx context.Context, orgID, memberID string, role 
 // --- ProjectRepo ---
 
 func (r ProjectRepo) List(ctx context.Context, orgID string, includeArchived bool) ([]project.Project, error) {
-	q := `SELECT id, organization_id, name, client, due_date, is_archived, created_at, updated_at FROM projects WHERE organization_id = $1`
+	q := `SELECT id, organization_id, division, kind, name, client, due_date, is_archived, created_at, updated_at FROM projects WHERE organization_id = $1`
 	if !includeArchived {
 		q += ` AND is_archived = FALSE`
 	}
@@ -420,7 +420,7 @@ func (r ProjectRepo) List(ctx context.Context, orgID string, includeArchived boo
 	out := make([]project.Project, 0)
 	for rows.Next() {
 		var p project.Project
-		if err := rows.Scan(&p.ID, &p.OrganizationID, &p.Name, &p.Client, &p.DueDate, &p.IsArchived, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.OrganizationID, &p.Division, &p.Kind, &p.Name, &p.Client, &p.DueDate, &p.IsArchived, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -431,9 +431,9 @@ func (r ProjectRepo) List(ctx context.Context, orgID string, includeArchived boo
 func (r ProjectRepo) Get(ctx context.Context, orgID, id string) (project.Project, error) {
 	var p project.Project
 	err := r.exec(ctx).QueryRowContext(ctx, r.q(`
-		SELECT id, organization_id, name, client, due_date, is_archived, created_at, updated_at
+		SELECT id, organization_id, division, kind, name, client, due_date, is_archived, created_at, updated_at
 		FROM projects WHERE organization_id = $1 AND id = $2
-	`), orgID, id).Scan(&p.ID, &p.OrganizationID, &p.Name, &p.Client, &p.DueDate, &p.IsArchived, &p.CreatedAt, &p.UpdatedAt)
+	`), orgID, id).Scan(&p.ID, &p.OrganizationID, &p.Division, &p.Kind, &p.Name, &p.Client, &p.DueDate, &p.IsArchived, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		if isNoRows(err) {
 			return project.Project{}, errs.NotFound("Proyek tidak ditemukan.")
@@ -445,17 +445,17 @@ func (r ProjectRepo) Get(ctx context.Context, orgID, id string) (project.Project
 
 func (r ProjectRepo) Create(ctx context.Context, p project.Project) error {
 	_, err := r.exec(ctx).ExecContext(ctx, r.q(`
-		INSERT INTO projects (organization_id, id, name, client, due_date, is_archived, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-	`), p.OrganizationID, p.ID, p.Name, p.Client, p.DueDate, p.IsArchived, p.CreatedAt, p.UpdatedAt)
+		INSERT INTO projects (organization_id, id, division, kind, name, client, due_date, is_archived, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	`), p.OrganizationID, p.ID, p.Division, p.Kind, p.Name, p.Client, p.DueDate, p.IsArchived, p.CreatedAt, p.UpdatedAt)
 	return err
 }
 
 func (r ProjectRepo) Update(ctx context.Context, p project.Project) error {
 	res, err := r.exec(ctx).ExecContext(ctx, r.q(`
-		UPDATE projects SET name = $1, client = $2, due_date = $3, is_archived = $4, updated_at = $5
-		WHERE organization_id = $6 AND id = $7
-	`), p.Name, p.Client, p.DueDate, p.IsArchived, p.UpdatedAt, p.OrganizationID, p.ID)
+		UPDATE projects SET division = $1, kind = $2, name = $3, client = $4, due_date = $5, is_archived = $6, updated_at = $7
+		WHERE organization_id = $8 AND id = $9
+	`), p.Division, p.Kind, p.Name, p.Client, p.DueDate, p.IsArchived, p.UpdatedAt, p.OrganizationID, p.ID)
 	if err != nil {
 		return err
 	}
