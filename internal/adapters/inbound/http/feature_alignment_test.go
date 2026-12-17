@@ -233,8 +233,23 @@ func TestVersionedTaskDNAExplanationsAndReviewWorkflow(t *testing.T) {
 	}
 	var candParsed struct {
 		RecommendationID string `json:"recommendationId"`
+		Overrun          struct {
+			Ratio     *float64 `json:"ratio"`
+			N         *int     `json:"n"`
+			Estimated *bool    `json:"estimated"`
+		} `json:"overrun"`
 	}
-	_ = json.Unmarshal(bCand, &candParsed)
+	if err := json.Unmarshal(bCand, &candParsed); err != nil {
+		t.Fatalf("decode candidates: %v", err)
+	}
+	// Frontend menolak seluruh respons kandidat bila overrun bukan {ratio, n, estimated}.
+	if o := candParsed.Overrun; o.Ratio == nil || *o.Ratio < 1 || o.N == nil || o.Estimated == nil {
+		t.Fatalf("candidates overrun must be {ratio, n, estimated}, got %s", string(bCand))
+	}
+	// Ringkasan AI belum didukung, jadi field opsional ini tidak dikirim agar banner gagal tidak tampil.
+	if strings.Contains(string(bCand), `"explanations"`) {
+		t.Fatalf("candidates must omit explanations while unsupported, got %s", string(bCand))
+	}
 	rExp, bExp := env.do("GET", "/api/v1/tasks/"+taskID+"/candidates/explanations?recommendationId="+candParsed.RecommendationID, mgrTok, nil, nil)
 	if rExp.StatusCode != http.StatusOK || !strings.Contains(string(bExp), `"explanations"`) {
 		t.Fatalf("candidates explanations failed: %d %s", rExp.StatusCode, string(bExp))

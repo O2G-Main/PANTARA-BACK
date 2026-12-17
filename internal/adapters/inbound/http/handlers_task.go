@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/Orang2-BU/pantara-back/internal/application/usecase"
+	"github.com/Orang2-BU/pantara-back/internal/domain/engine"
 	"github.com/Orang2-BU/pantara-back/internal/domain/errs"
 	"github.com/Orang2-BU/pantara-back/internal/domain/task"
 	"github.com/Orang2-BU/pantara-back/internal/domain/workspace"
@@ -145,10 +146,10 @@ func (h *taskHandlers) candidates(w http.ResponseWriter, r *http.Request) {
 		"candidates":       ranked.Candidates,
 		"filtered":         ranked.Filtered,
 		"weights":          weights,
-		"overrun":          overrun,
-		"explanations": map[string]any{
-			"status": "unavailable",
-			"items":  []any{},
+		"overrun": map[string]any{
+			"ratio":     overrun.Factor,
+			"n":         overrun.Samples,
+			"estimated": overrun.Samples < engine.MinSamples,
 		},
 	})
 }
